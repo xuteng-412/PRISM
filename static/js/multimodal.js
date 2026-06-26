@@ -1,0 +1,705 @@
+/**
+ * 多模态聊天前端脚本 (v3 — 重构版)
+ * ======================================
+ *
+ * 功能：
+ * 1. 文本消息发送（含超时控制、请求取消）
+ * 2. 语音录制和识别 → 自动发送
+ * 3. 摄像头拍照和情绪识别
+ * 4. 图片上传情绪识别
+ * 5. 语音回复播放（TTS）
+ * 6. 暗色模式切换
+ * 7. 安全告警响应
+ *
+ * 对接后端 API（4 个端点）：
+ *   POST /api/v1/chat                              — 文本聊天
+ *   POST /api/v1/multimodal/speech-to-text         — 语音转文字
+ *   POST /api/v1/multimodal/emotion-detect         — 图像情绪识别
+ *   POST /api/v1/multimodal/text-to-speech/base64  — 文字转语音
+ */
+
+
+// ============================================================
+// 常量
+// ============================================================
+const API_BASE = '/api/v1';
+const REQUEST_TIMEOUT_MS = 60000;
+
+const emotionCNMap = {
+    'angry': '愤怒',
+    'disgust': '厌恶',
+    'fear': '恐惧',
+    'happy': '开心',
+    'sad': '悲伤',
+    'surprise': '惊讶',
+    'neutral': '平静',
+    'unknown': '未知'
+};
+
+
+// ============================================================
+// 全局状态（集中管理）
+// ============================================================
+const STATE = {
+    sessionId: null,
+
+    // 文本聊天
+    loading: false,
+    abortController: null,
+
+    // TTS
+    ttsEnabled: true,
+
+    // 录音
+    mediaRecorder: null,
+    audioChunks: [],
+    recordingStartTime: null,
+    recordingTimer: null,
+
+    // 摄像头
+    cameraStream: null,
+    cameraActive: false,
+};
+
+
+// ============================================================
+// DOM 引用
+// ============================================================
+const chatMessages = document.getElementById('chat-messages');
+const messageInput = document.getElementById('message-input');
+const sendBtn = document.getElementById('send-btn');
+const typingIndicator = document.getElementById('typing-indicator');
+const sessionStatus = document.getElementById('session-status');
+const newSessionBtn = document.getElementById('new-session-btn');
+
+const voiceBtn = document.getElementById('voice-btn');
+const cameraBtn = document.getElementById('camera-btn');
+const ttsToggle = document.getElementById('tts-toggle');
+const recordingOverlay = document.getElementById('recording-overlay');
+const stopRecordingBtn = document.getElementById('stop-recording-btn');
+const recordingTimerDisplay = document.getElementById('recording-timer');
+const recordingText = document.getElementById('recording-text');
+
+const emotionPanel = document.getElementById('emotion-panel');
+const closeEmotionBtn = document.getElementById('close-emotion-btn');
+const emotionType = document.getElementById('emotion-type');
+const intensityFill = document.getElementById('intensity-fill');
+const intensityValue = document.getElementById('intensity-value');
+
+const cameraPreview = document.getElementById('camera-preview');
+const cameraCanvas = document.getElementById('camera-canvas');
+const imageInput = document.getElementById('image-input');
+
+
+// ============================================================
+// 初始化
+// ============================================================
+document.addEventListener('DOMContentLoaded', () => {
+    initEventListeners();
+    updateTTSToggle();
+    initDarkMode();
+});
+
+function initEventListeners() {
+    sendBtn.addEventListener('click', () => sendMessage());
+
+    messageInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            sendMessage();
+        }
+    });
+
+    messageInput.addEventListener('input', autoResizeTextarea);
+
+    newSessionBtn.addEventListener('click', createNewSession);
+
+    voiceBtn.addEventListener('click', toggleVoiceRecording);
+    stopRecordingBtn.addEventListener('click', stopRecording);
+
+    cameraBtn.addEventListener('click', toggleCamera);
+
+    ttsToggle.addEventListener('click', toggleTTS);
+
+    closeEmotionBtn.addEventListener('click', () => {
+        emotionPanel.classList.remove('show');
+    });
+
+    imageInput.addEventListener('change', handleImageUpload);
+
+    const themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn) {
+        themeBtn.addEventListener('click', toggleDarkMode);
+    }
+}
+
+
+// ============================================================
+// 状态管理
+// ============================================================
+/** 唯一入口：切换加载态，控制输入框和发送按钮 */
+function setLoading(loading) {
+    STATE.loading = loading;
+    sendBtn.disabled = loading;
+    messageInput.disabled = loading;
+}
+
+function cancelCurrentRequest() {
+    if (STATE.abortController) {
+        STATE.abortController.abort();
+        STATE.abortController = null;
+    }
+}
+
+function updateSessionStatus() {
+    if (STATE.sessionId) {
+        sessionStatus.textContent = `会话: ${STATE.sessionId.substring(0, 8)}...`;
+    } else {
+        sessionStatus.textContent = '会话: 未开始';
+    }
+}
+
+
+// ============================================================
+// 工具函数
+// ============================================================
+function htmlEscape(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML.replace(/\n/g, '<br>');
+}
+
+function shouldAutoScroll() {
+    const threshold = 120;
+    return chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight < threshold;
+}
+
+function scrollChat() {
+    chatMessages.scrollTo({
+        top: chatMessages.scrollHeight,
+        behavior: 'auto'
+    });
+}
+
+function autoResizeTextarea() {
+    messageInput.style.height = 'auto';
+    messageInput.style.height = Math.min(messageInput.scrollHeight, 120) + 'px';
+}
+
+function showTyping() {
+    typingIndicator.classList.add('show');
+    if (shouldAutoScroll()) scrollChat();
+}
+
+function hideTyping() {
+    typingIndicator.classList.remove('show');
+}
+
+/** 按 HTTP 状态码提供不同的错误提示 */
+function getErrorMessage(status) {
+    if (status === 422) return '消息内容不符合要求，请修改后重试。';
+    if (status === 413) return '消息过长，请缩短后重试。';
+    if (status >= 500) return '服务器繁忙，请稍后重试。';
+    return '抱歉，发生了错误。请稍后重试。';
+}
+
+/** 创建带超时的 fetch */
+function fetchWithTimeout(url, options = {}, timeout = REQUEST_TIMEOUT_MS) {
+    STATE.abortController = new AbortController();
+    const timer = setTimeout(() => STATE.abortController.abort(), timeout);
+
+    return fetch(url, {
+        ...options,
+        signal: STATE.abortController.signal
+    }).finally(() => clearTimeout(timer));
+}
+
+
+// ============================================================
+// 消息渲染
+// ============================================================
+/**
+ * 添加一条消息到聊天区
+ * @param {string}  content     — 消息文本
+ * @param {boolean} isUser      — 是否为用户消息
+ * @param {string}  [audioBase64=null] — TTS 音频 base64（仅 AI 消息）
+ */
+function addMessage(content, isUser, audioBase64 = null) {
+    const welcomeMsg = chatMessages.querySelector('.welcome-message');
+    if (welcomeMsg) welcomeMsg.remove();
+
+    const messageDiv = document.createElement('div');
+    messageDiv.className = `message ${isUser ? 'user' : 'ai'}`;
+
+    const avatar = document.createElement('div');
+    avatar.className = 'message-avatar';
+    avatar.textContent = isUser ? '👤' : '🤖';
+
+    const messageContent = document.createElement('div');
+    messageContent.className = 'message-content';
+    messageContent.innerHTML = htmlEscape(content);
+
+    const timeDiv = document.createElement('div');
+    timeDiv.className = 'message-time';
+    timeDiv.textContent = new Date().toLocaleTimeString('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit'
+    });
+
+    messageContent.appendChild(timeDiv);
+
+    if (!isUser && audioBase64) {
+        const audioPlayer = document.createElement('div');
+        audioPlayer.className = 'audio-player';
+        const audio = document.createElement('audio');
+        audio.controls = true;
+        audio.src = `data:audio/mpeg;base64,${audioBase64}`;
+        audioPlayer.appendChild(audio);
+        messageContent.appendChild(audioPlayer);
+    }
+
+    messageDiv.appendChild(avatar);
+    messageDiv.appendChild(messageContent);
+
+    chatMessages.appendChild(messageDiv);
+    if (shouldAutoScroll()) scrollChat();
+}
+
+function showError(content) {
+    hideTyping();
+    addMessage(content, false);
+}
+
+
+// ============================================================
+// 文本聊天
+// ============================================================
+/**
+ * 发送消息到后端，渲染 AI 回复
+ * @param {string} [messageOverride] — 外部传入的消息文本（语音识别后自动发送），
+ *                                     留空则从输入框读取
+ */
+async function sendMessage(messageOverride) {
+    const message = messageOverride != null
+        ? String(messageOverride).trim()
+        : messageInput.value.trim();
+
+    if (!message || STATE.loading) return;
+
+    // 用户手动输入时添加用户消息 + 清空输入框
+    if (!messageOverride) {
+        addMessage(message, true);
+        messageInput.value = '';
+        messageInput.style.height = 'auto';
+    }
+
+    setLoading(true);
+    showTyping();
+
+    try {
+        const response = await fetchWithTimeout(`${API_BASE}/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                message: message,
+                session_id: STATE.sessionId,
+                enable_thought_chain: true,
+                enable_emotion_analysis: true
+            })
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        STATE.abortController = null;
+
+        STATE.sessionId = data.session_id;
+        updateSessionStatus();
+
+        hideTyping();
+
+        // 安全告警：高风险内容（自伤/自杀/暴力）触发
+        if (data.safety_alert) {
+            addMessage(
+                '⚠️ 系统检测到高风险内容。如果您正处于危机中，请立即拨打心理援助热线：400-161-9995 或 120。',
+                false
+            );
+        }
+
+        let audioBase64 = null;
+        if (STATE.ttsEnabled && data.response) {
+            audioBase64 = await fetchTTS(data.response);
+        }
+
+        addMessage(data.response, false, audioBase64);
+
+        if (data.emotion_analysis) {
+            updateEmotionPanel(data.emotion_analysis);
+        }
+
+    } catch (error) {
+        STATE.abortController = null;
+        if (error.name === 'AbortError') {
+            showError('请求超时，请检查网络后重试。');
+        } else {
+            const status = error.message.startsWith('HTTP ')
+                ? parseInt(error.message.slice(5), 10)
+                : 0;
+            console.error('Chat error:', error);
+            showError(getErrorMessage(status));
+        }
+    } finally {
+        setLoading(false);
+    }
+}
+
+
+// ============================================================
+// TTS（文字转语音）
+// ============================================================
+async function fetchTTS(text) {
+    try {
+        const response = await fetch(`${API_BASE}/multimodal/text-to-speech/base64`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text })
+        });
+
+        if (response.ok) {
+            const data = await response.json();
+            return data.audio_base64;
+        }
+    } catch (e) {
+        console.warn('TTS failed:', e);
+    }
+    return null;
+}
+
+function toggleTTS() {
+    STATE.ttsEnabled = !STATE.ttsEnabled;
+    updateTTSToggle();
+}
+
+function updateTTSToggle() {
+    ttsToggle.classList.toggle('active', STATE.ttsEnabled);
+}
+
+
+// ============================================================
+// 语音录制 & 识别
+// ============================================================
+async function toggleVoiceRecording() {
+    if (STATE.mediaRecorder && STATE.mediaRecorder.state === 'recording') {
+        stopRecording();
+    } else {
+        await startRecording();
+    }
+}
+
+async function startRecording() {
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+        STATE.mediaRecorder = new MediaRecorder(stream);
+        STATE.audioChunks = [];
+
+        STATE.mediaRecorder.ondataavailable = (event) => {
+            if (event.data.size > 0) STATE.audioChunks.push(event.data);
+        };
+
+        STATE.mediaRecorder.onstop = async () => {
+            // 无论正常停止还是异常停止，都清理录音 UI
+            voiceBtn.classList.remove('recording');
+            recordingOverlay.classList.remove('show');
+            if (STATE.recordingTimer) {
+                clearInterval(STATE.recordingTimer);
+                STATE.recordingTimer = null;
+            }
+
+            const audioBlob = new Blob(STATE.audioChunks, { type: 'audio/webm' });
+            await handleSpeechToText(audioBlob);
+
+            stream.getTracks().forEach(track => track.stop());
+        };
+
+        STATE.mediaRecorder.start();
+        STATE.recordingStartTime = Date.now();
+
+        voiceBtn.classList.add('recording');
+        recordingOverlay.classList.add('show');
+
+        STATE.recordingTimer = setInterval(updateRecordingTimer, 1000);
+
+    } catch (error) {
+        console.error('Error starting recording:', error);
+        alert('无法访问麦克风，请检查权限设置。');
+    }
+}
+
+function stopRecording() {
+    if (STATE.mediaRecorder && STATE.mediaRecorder.state === 'recording') {
+        STATE.mediaRecorder.stop();
+    }
+    // UI 清理已移至 mediaRecorder.onstop 统一处理
+}
+
+function updateRecordingTimer() {
+    const elapsed = Math.floor((Date.now() - STATE.recordingStartTime) / 1000);
+    const mins = Math.floor(elapsed / 60).toString().padStart(2, '0');
+    const secs = (elapsed % 60).toString().padStart(2, '0');
+    recordingTimerDisplay.textContent = `${mins}:${secs}`;
+}
+
+/**
+ * 将录音 Blob 发送给后端进行语音识别，
+ * 识别成功后以识别的文本自动调用 sendMessage
+ */
+async function handleSpeechToText(audioBlob) {
+    // 不调用 setLoading，避免 sendMessage 守卫被阻塞；
+    // 仅禁用语音按钮以防重复录制
+    voiceBtn.disabled = true;
+    showTyping();
+    recordingText.textContent = '正在识别语音...';
+
+    try {
+        const formData = new FormData();
+        formData.append('audio', audioBlob, 'recording.webm');
+
+        const response = await fetch(`${API_BASE}/multimodal/speech-to-text`, {
+            method: 'POST',
+            body: formData
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+
+        if (data.text) {
+            addMessage(`🎤 ${data.text}`, true);
+            // 统一走 sendMessage 获取 AI 回复（此时 STATE.loading 为 false，守卫通过）
+            await sendMessage(data.text);
+        } else {
+            hideTyping();
+            showError('未能识别语音内容，请重试。');
+        }
+
+    } catch (error) {
+        console.error('STT error:', error);
+        hideTyping();
+        showError('语音识别失败，请重试。');
+    } finally {
+        voiceBtn.disabled = false;
+        recordingText.textContent = '正在录音...';
+    }
+}
+
+
+// ============================================================
+// 摄像头 & 视觉情绪识别
+// ============================================================
+async function toggleCamera() {
+    if (STATE.cameraStream) {
+        stopCamera();
+    } else {
+        await startCamera();
+    }
+}
+
+async function startCamera() {
+    try {
+        STATE.cameraStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user', width: 640, height: 480 }
+        });
+
+        cameraPreview.srcObject = STATE.cameraStream;
+        cameraPreview.classList.add('show');
+        cameraBtn.classList.add('active');
+
+        // 点击画面拍照并分析情绪
+        cameraPreview.addEventListener('click', captureAndAnalyze);
+
+    } catch (error) {
+        console.error('Error starting camera:', error);
+        alert('无法访问摄像头，请检查权限设置。');
+    }
+}
+
+function stopCamera() {
+    if (STATE.cameraStream) {
+        STATE.cameraStream.getTracks().forEach(track => track.stop());
+        STATE.cameraStream = null;
+    }
+    cameraPreview.classList.remove('show');
+    cameraBtn.classList.remove('active');
+    // 移除监听器防止重复绑定
+    cameraPreview.removeEventListener('click', captureAndAnalyze);
+}
+
+async function captureAndAnalyze() {
+    if (!STATE.cameraStream) return;
+
+    const context = cameraCanvas.getContext('2d');
+    cameraCanvas.width = cameraPreview.videoWidth;
+    cameraCanvas.height = cameraPreview.videoHeight;
+    context.drawImage(cameraPreview, 0, 0);
+
+    const imageData = cameraCanvas.toDataURL('image/jpeg', 0.8);
+    const base64Data = imageData.split(',')[1];
+
+    await analyzeImageEmotion(base64Data);
+}
+
+/**
+ * 发送图片 base64 到后端情绪检测端点，更新面板
+ * （摄像头拍照和文件上传共用此函数）
+ */
+async function analyzeImageEmotion(base64Data) {
+    setLoading(true);
+    showTyping();
+
+    try {
+        const response = await fetch(`${API_BASE}/multimodal/emotion-detect`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ image_data: base64Data })
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+
+        hideTyping();
+
+        if (data.face_detected) {
+            updateEmotionPanel({
+                primary_emotion: data.primary_emotion,
+                intensity: data.confidence
+            });
+
+            addMessage(
+                `📷 检测到情绪: ${emotionCNMap[data.primary_emotion] || data.primary_emotion} (${Math.round(data.confidence * 100)}%)`,
+                false
+            );
+        } else {
+            addMessage('📷 未检测到人脸，请确保面部在画面中。', false);
+        }
+
+    } catch (error) {
+        console.error('Emotion detect error:', error);
+        hideTyping();
+        showError('情绪识别失败，请重试。');
+    } finally {
+        setLoading(false);
+    }
+}
+
+function handleImageUpload(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (e) => {
+        const base64Data = e.target.result.split(',')[1];
+        analyzeImageEmotion(base64Data);
+    };
+
+    reader.readAsDataURL(file);
+    // 重置 input 以允许重复上传同一文件
+    event.target.value = '';
+}
+
+
+// ============================================================
+// 情绪面板
+// ============================================================
+/**
+ * 更新右侧情绪分析面板
+ * @param {Object} emotionState — 情绪数据
+ */
+function updateEmotionPanel(emotionState) {
+    emotionPanel.classList.add('show');
+
+    const primaryEmotion = emotionState.primary_emotion || 'unknown';
+    const intensity = Math.round((emotionState.intensity ?? 0.5) * 100);
+
+    emotionType.textContent = emotionCNMap[primaryEmotion] || primaryEmotion;
+    intensityFill.style.width = intensity + '%';
+    intensityValue.textContent = intensity + '%';
+}
+
+function resetEmotionPanel() {
+    emotionType.textContent = '-';
+    intensityFill.style.width = '0%';
+    intensityValue.textContent = '0%';
+}
+
+
+// ============================================================
+// 会话管理
+// ============================================================
+function createNewSession() {
+    cancelCurrentRequest();
+    STATE.sessionId = null;
+    setLoading(false);
+
+    chatMessages.innerHTML = `
+        <div class="welcome-message">
+            <div class="welcome-illustration">
+                <div class="welcome-halo"></div>
+                <div class="welcome-icon">💬</div>
+            </div>
+            <h2>欢迎使用心理咨询AI助手</h2>
+            <p>我是一个专业的心理咨询AI，可以倾听你的烦恼，帮助你缓解压力。</p>
+            <p>请放心，我们的对话是保密的。你可以随时开始分享你的感受。</p>
+            <div class="feature-tags">
+                <span class="tag">🎤 语音输入</span>
+                <span class="tag">📷 情绪识别</span>
+                <span class="tag">🔊 语音回复</span>
+            </div>
+        </div>
+    `;
+
+    updateSessionStatus();
+    resetEmotionPanel();
+    emotionPanel.classList.remove('show');
+    messageInput.focus();
+}
+
+
+// ============================================================
+// 暗色模式
+// ============================================================
+function initDarkMode() {
+    const saved = localStorage.getItem('theme');
+    if (saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.body.classList.add('dark');
+    }
+    updateThemeToggleIcon();
+
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
+        if (!localStorage.getItem('theme')) {
+            document.body.classList.toggle('dark', e.matches);
+            updateThemeToggleIcon();
+        }
+    });
+}
+
+function toggleDarkMode() {
+    document.body.classList.toggle('dark');
+    const isDark = document.body.classList.contains('dark');
+    localStorage.setItem('theme', isDark ? 'dark' : 'light');
+    updateThemeToggleIcon();
+}
+
+function updateThemeToggleIcon() {
+    const btn = document.getElementById('theme-toggle');
+    if (btn) {
+        btn.textContent = document.body.classList.contains('dark') ? '☀️' : '🌙';
+    }
+}
