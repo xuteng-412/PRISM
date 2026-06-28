@@ -11,7 +11,10 @@ class Settings(BaseSettings):
     OPENAI_API_BASE: str = "http://localhost:8000/v1"
     MODEL_NAME: str = "qwen2.5-7b-instruct"
     SCORING_MODEL_NAME: str = "qwen-turbo"  # 量表计分专用轻量模型
-    EMBEDDING_MODEL_NAME: str = "tongyi-embedding-vision-flash-2026-03-06"  # Embedding 模型
+    # Embedding（默认走 Ollama 本地，也可配百炼等兼容 API）
+    EMBEDDING_MODEL_NAME: str = "nomic-embed-text"
+    EMBEDDING_API_BASE: str = "http://localhost:11434/v1"
+    EMBEDDING_API_KEY: str = "ollama"  # Ollama 不需要 real key，但不能为空
     TEMPERATURE: float = 0.7
     MAX_TOKENS: int = 2048
 
@@ -47,15 +50,19 @@ class Settings(BaseSettings):
     )
     WHISPER_DEVICE: str = "auto"
 
+    # Text emotion classification engine
+    EMOTION_ENGINE: str = "onnx"       # "keyword" | "onnx"
+    EMOTION_ONNX_MODEL_PATH: str = "models/emotion_classifier/model.onnx"
+    EMOTION_ONNX_TOKENIZER_PATH: str = ""  # 空 = 同 model_path 目录
+
     # Multimodal emotion stack
     AUDIO_EMOTION_BACKEND: str = "sensevoice"
     VISUAL_EMOTION_BACKEND: str = "emotiefflib"
     ENABLE_MULTIMODAL_EMOTION_FUSION: bool = True
 
-    # 安全过滤 — 多模态（ASR 后端由 ASR_BACKEND 统一控制）
-    SAFETY_NSFW_MODEL_PATH: str = ""
+    # 安全过滤 — 多模态
+    SAFETY_MODEL_PATH: str = ""
     SAFETY_DEVICE: str = "cuda"
-    SAFETY_MODEL_TYPE: str = "nsfw"  # "nsfw"（仅色情）或 "clip"（多类别零样本：色情/暴力/血腥/自残/毒品）
 
     # Tavily search API（知识库 fallback）
     TAVILY_API_KEY: str = ""

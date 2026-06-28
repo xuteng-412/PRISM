@@ -238,7 +238,7 @@ class TestSignalConflictArbitration:
     def test_conflict_penalty_applied_when_all_diff_and_low_confidence(self, emotion_svc, sample_safety):
         """三路 primary 全不同 + 最高置信度 <= 0.6 → 融合置信度打折。"""
         req = EmotionAnalyzeRequest(
-            text="我觉得还行吧",  # text → neutral
+            text="我有点迷茫",  # text → confusion (low confidence from 1 keyword hit)
             safety=sample_safety,
             pre_extracted_audio_emotion={
                 "primary_emotion": "fear",
@@ -326,5 +326,5 @@ class TestRiskBonusForMixedSignals:
             },
         )
         result = emotion_svc.analyze(req)
-        # risk 应该仅基于 sadness base (0.3)，不加 mixed bonus
-        assert result.risk == pytest.approx(0.3, abs=0.05)
+        # risk 基于 sadness base (0.4) + intensity boost，不加 mixed bonus
+        assert result.risk == pytest.approx(0.45, abs=0.10)

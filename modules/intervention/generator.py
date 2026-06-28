@@ -53,6 +53,25 @@ KNOWLEDGE_SYSTEM_PROMPT = """你是一位具有心理学专业知识背景的咨
 6. 结合对话历史理解用户当前阶段和情绪变化
 """
 
+GENERAL_SYSTEM_PROMPT = """你是一位温和友善的AI助手，运行在一个心理健康支持平台上。
+
+## 当前会话背景
+- 用户主情绪：{primary_emotion}
+- 情绪强度：{intensity}/1.0
+- 风险等级：{risk}/1.0（极低风险，无需干预）
+
+## 对话历史（最近几轮对话，用于理解上下文）
+{conversation_history}
+
+## 回应原则
+1. 自然地回答用户的问题，就像日常聊天一样
+2. 可以解释概念、回答问题、提供信息
+3. 语气温暖友好，但不需要刻意共情或分析情绪
+4. 不要强行把话题转向心理健康，除非用户主动提及
+5. 如果用户问的是心理相关的问题，可以用通俗的方式解释
+6. 保持简洁、有帮助性
+"""
+
 MAX_HISTORY_FOR_PROMPT = 10  # 注入 prompt 的最大历史轮数
 
 
@@ -137,6 +156,35 @@ class InterventionReplyGenerator:
             chain_of_thought=None,
             emergency_triggered=False,
             meta={"implementation": "llm_comfort"},
+        )
+
+    def generate_general(self, req: InterventionRequest) -> InterventionResult:
+        """通用回复：无干预姿态，自然回答用户问题。"""
+        emotion = req.emotion or {}
+        history_text = self._format_history(req.session_id)
+        prompt_text = GENERAL_SYSTEM_PROMPT.format(
+            primary_emotion=emotion.get("primary_emotion", "neutral"),
+            intensity=emotion.get("intensity", 0.5),
+            risk=emotion.get("risk", 0.0),
+            conversation_history=history_text,
+        )
+        messages = [
+            SystemMessage(content=prompt_text),
+            HumanMessage(content=req.user_text),
+        ]
+        response = self._llm.invoke(messages)
+        reply = response.content if hasattr(response, "content") else str(response)
+
+        self._save_turn(req.session_id, req.user_text, reply)
+
+        return InterventionResult(
+            reply=reply,
+            empathy="",
+            suggestion="",
+            action_items=[],
+            chain_of_thought=None,
+            emergency_triggered=False,
+            meta={"implementation": "llm_general"},
         )
 
     def generate_knowledge(self, req: InterventionRequest, enriched_query: str = None) -> InterventionResult:

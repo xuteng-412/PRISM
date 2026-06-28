@@ -9,7 +9,7 @@ from typing import Any, Dict
 from schemas.contracts import RouteDecision, RouteRequest
 
 
-BAND_MAP = {"comfort": "low", "knowledge": "mid", "crisis": "high"}
+BAND_MAP = {"general": "none", "comfort": "low", "knowledge": "mid", "crisis": "high"}
 
 
 def _load_rules(path: str) -> Dict[str, Any]:
@@ -33,9 +33,10 @@ class RouterService:
         t = self._rules["thresholds"]
         crisis_t = float(t["crisis_risk"])
         knowledge_t = float(t["knowledge_risk"])
+        general_t = float(t.get("general_risk", 0.15))
 
         # 第一步：risk → 段位
-        risk_route = self._risk_to_route(risk, crisis_t, knowledge_t)
+        risk_route = self._risk_to_route(risk, crisis_t, knowledge_t, general_t)
 
         # 第二步：安全等级修正
         escalated = False
@@ -53,6 +54,7 @@ class RouterService:
             route=route,
             crisis_t=crisis_t,
             knowledge_t=knowledge_t,
+            general_t=general_t,
             risk_route=risk_route,
             escalated=escalated,
             bias_info=bias_info,
@@ -60,7 +62,8 @@ class RouterService:
         )
 
         # reason 格式："{风险段}:{修正标签}"
-        reason_parts = [f"{BAND_MAP[route]}_risk"]
+        risk_label = BAND_MAP[route] if BAND_MAP[route] != "none" else "general"
+        reason_parts = [f"{risk_label}_risk"]
         if escalated:
             reason_parts.append("safety_escalate")
         if bias_info["bias_tag"]:
@@ -98,7 +101,7 @@ class RouterService:
 
     def _should_escalate_safety(self, safety_level: int) -> bool:
         esc = self._rules.get("safety_escalation", {})
-        return bool(esc.get("level_1_escalate")) and safety_level >= 1
+        return bool(esc.get("level_1_escalate")) and safety_level >= 2
 
     def _compute_emotion_bias(self, primary_emotion: str, intensity: float, route: str) -> dict:
         """计算情绪偏向信息，返回 label, tag, applied, boundary_dist 等。"""
@@ -145,6 +148,7 @@ class RouterService:
         route: str,
         crisis_t: float,
         knowledge_t: float,
+        general_t: float,
         risk_route: str,
         escalated: bool,
         bias_info: dict,
@@ -153,11 +157,15 @@ class RouterService:
         conf_cfg = self._rules.get("confidence", {})
         confidence = 1.0
 
-        # 边界距离扣分
-        dist = min(
-            abs(risk - crisis_t) if risk < crisis_t or route == "crisis" else 1.0,
-            abs(risk - knowledge_t) if risk < knowledge_t or route == "comfort" else 1.0,
-        )
+        # 边界距离扣分（到最近边界的距离）
+        candidates = []
+        if route == "crisis" or risk < crisis_t:
+            candidates.append(abs(risk - crisis_t))
+        if route in ("crisis", "knowledge") or risk < knowledge_t:
+            candidates.append(abs(risk - knowledge_t))
+        if route in ("crisis", "knowledge", "comfort") or risk < general_t:
+            candidates.append(abs(risk - general_t))
+        dist = min(candidates) if candidates else 1.0
         near_d = float(conf_cfg.get("boundary_near_distance", 0.05))
         close_d = float(conf_cfg.get("boundary_close_distance", 0.10))
         if dist < near_d:
@@ -192,15 +200,19 @@ class RouterService:
     # ==================================================================
 
     @staticmethod
-    def _risk_to_route(risk: float, crisis: float, knowledge: float) -> str:
+    def _risk_to_route(risk: float, crisis: float, knowledge: float, general: float) -> str:
         if risk >= crisis:
             return "crisis"
         if risk >= knowledge:
             return "knowledge"
-        return "comfort"
+        if risk >= general:
+            return "comfort"
+        return "general"
 
     @staticmethod
     def _escalate_band(route: str) -> str:
+        if route == "general":
+            return "comfort"
         if route == "comfort":
             return "knowledge"
         if route == "knowledge":

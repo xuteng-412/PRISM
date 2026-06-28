@@ -59,9 +59,9 @@ class InterventionService:
         return SessionManager.get_session(session_id)
 
     def _resolve_route(self, req: InterventionRequest) -> str:
-        """处理低置信度回退：knowledge + confidence<0.5 → comfort"""
+        """处理低置信度回退：knowledge/general + confidence<0.5 → 退回上一级"""
         route_dict = req.route or {}
-        route = route_dict.get("route") or "comfort"
+        route = route_dict.get("route") or "general"
         confidence = route_dict.get("confidence", 1.0)
 
         # crisis 路由不降级，安全优先
@@ -70,6 +70,10 @@ class InterventionService:
 
         # knowledge 低置信度 → 退回 comfort
         if route == "knowledge" and confidence < 0.5:
+            return "comfort"
+
+        # general 低置信度 → 退回 comfort
+        if route == "general" and confidence < 0.5:
             return "comfort"
 
         return route
@@ -82,6 +86,9 @@ class InterventionService:
 
         if route == "crisis":
             return self._get_crisis().handle(req)
+
+        if route == "general":
+            return self._get_generator().generate_general(req)
 
         if route == "comfort":
             return self._get_generator().generate_comfort(req)

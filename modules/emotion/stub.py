@@ -2,63 +2,53 @@
 
 - 有 video：视觉 + 音频 + 文本三模态融合
 - 有 audio_path：语音情绪 + 文本辅助 → 融合
-- 无 audio_path：关键词情绪分析
+- 无 audio_path：文本情绪分析（可插拔引擎：关键词 / ONNX）
 """
+
 from __future__ import annotations
 
 import os
-import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional
 
 from schemas.contracts import EmotionAnalyzeRequest, EmotionTags
 from multimodal.audio_emotion import AudioEmotionResult, get_audio_emotion_recognizer
 from multimodal.emotion_fusion import EmotionSignal, FusedEmotionResult, build_signal, fuse_emotions
 
-_SUPPORTED_EMOTIONS = (
-    "neutral", "anxiety", "sadness", "anger",
-    "fear", "stress", "happiness", "confusion",
+from modules.emotion.base import TextEmotionEngine, TextEmotionResult
+from modules.emotion.keyword_engine import (
+    _EMOTION_RISK_BASE,
+    _INTENSITY_KEYWORDS,
+    KeywordEmotionEngine,
 )
 
 _CONFLICT_PENALTY = 0.7
 _CONFLICT_MAX_CONFIDENCE = 0.6
 _MIXED_SIGNAL_RISK_BONUS = 0.1
 
-_KEYWORD_GROUPS: Dict[str, list] = {
-    "anxiety": [r"焦虑", r"紧张", r"担心", r"害怕", r"\banxious\b", r"\bnervous\b", r"\bworried\b"],
-    "sadness": [r"难过", r"伤心", r"低落", r"委屈", r"\bsad\b", r"\bdown\b", r"\bdepressed\b"],
-    "anger": [r"生气", r"愤怒", r"烦死", r"气死", r"\bangry\b", r"\bmad\b", r"\bfurious\b"],
-    "fear": [r"恐惧", r"害怕", r"不敢", r"\bafraid\b", r"\bscared\b", r"\bfear\b"],
-    "stress": [r"压力", r"崩溃", r"扛不住", r"\bstress\b", r"\boverwhelmed\b"],
-    "happiness": [r"开心", r"高兴", r"轻松", r"\bhappy\b", r"\brelieved\b", r"\bglad\b"],
-    "confusion": [r"迷茫", r"困惑", r"不知道", r"\bconfused\b", r"\blost\b"],
-}
-
-_EMOTION_RISK_BASE: Dict[str, float] = {
-    "fear": 0.6,
-    "anger": 0.5,
-    "stress": 0.5,
-    "anxiety": 0.4,
-    "sadness": 0.4,
-    "confusion": 0.2,
-    "happiness": 0.0,
-    "neutral": 0.0,
-}
-
-# 强度计算关键词（加重级症状词，区别于分类关键词）
-_INTENSITY_KEYWORDS = [
-    "焦虑", "紧张", "害怕", "难过", "伤心", "生气", "愤怒", "恐惧", "崩溃",
-    "低落", "没兴趣", "吃不下", "睡不着", "受不了", "绝望", "撑不住",
-    "严重", "非常", "特别", "极了", "死", "完全", "一直",
-]
-
 
 class EmotionService:
-    """情绪分析服务。实现 EmotionPort 协议。"""
+    """情绪分析服务。实现 EmotionPort 协议。
+
+    文本情绪分类由可插拔的 TextEmotionEngine 完成，
+    默认使用 KeywordEmotionEngine（零依赖）。
+    """
+
+    def __init__(self, text_engine: Optional[TextEmotionEngine] = None) -> None:
+        self._text_engine: TextEmotionEngine = text_engine or KeywordEmotionEngine()
+        self._last_text_result: Optional[TextEmotionResult] = None
 
     def analyze(self, req: EmotionAnalyzeRequest) -> EmotionTags:
-        text_primary, kw_count = self._text_emotion(req.text)
+        text_result = self._text_engine.predict(req.text)
+        self._last_text_result = text_result
+
+        text_primary = text_result.primary_emotion
+        kw_count = text_result.hit_count
+
         audio_result: Optional[AudioEmotionResult] = None
-        modality_notes: Dict[str, Any] = {"source": "text_keywords"}
+        modality_notes: Dict[str, Any] = {
+            "source": "text_keywords",
+            "text_engine": self._text_engine.model_name,
+        }
         audio_duration_s: Optional[float] = None
 
         # 尝试语音情绪：优先用预提取数据，否则调 AudioEmotionRecognizer
@@ -82,21 +72,22 @@ class EmotionService:
             except Exception:
                 audio_result = None
 
-        # 计算强度
-        intensity = self._compute_intensity(req.text, kw_count, audio_duration_s)
+        # 计算强度（使用引擎结果优化 ONNX 场景）
+        if text_result.hit_count > 0 or not text_result.all_emotions:
+            intensity = self._compute_intensity(req.text, kw_count, audio_duration_s)
+        else:
+            intensity = self._compute_intensity_from_model(text_result, req.text)
 
         # 构建各路信号
-        signals: List[Optional[EmotionSignal]] = []
-
-        # 文本信号（必选）
+        # 文本信号（必选）：使用引擎的真实 confidence 和 all_emotions
         text_signal = build_signal(
             source="text",
             payload={
                 "primary_emotion": text_primary,
-                "confidence": 0.3,
-                "all_emotions": {},
+                "confidence": text_result.confidence,
+                "all_emotions": text_result.all_emotions,
             },
-            model_name="text_keywords",
+            model_name=self._text_engine.model_name,
         )
 
         # 音频信号
@@ -177,30 +168,10 @@ class EmotionService:
             intensity=intensity,
             risk=risk,
             modality_notes=modality_notes,
+            intent=text_result.intent,
         )
 
-    def _text_emotion(self, text: str) -> Tuple[str, int]:
-        lowered = text.lower()
-        scores = {emotion: 0 for emotion in _SUPPORTED_EMOTIONS}
-        for emotion, patterns in _KEYWORD_GROUPS.items():
-            for pattern in patterns:
-                if re.search(pattern, lowered):
-                    scores[emotion] += 1
-
-        if "!" in text:
-            scores["anger"] += 0.5
-            scores["happiness"] += 0.25
-        if "..." in text or "？" in text or "?" in text:
-            scores["anxiety"] += 0.25
-            scores["confusion"] += 0.25
-
-        primary = max(scores.items(), key=lambda item: item[1])[0]
-        total_hits = sum(scores.values())
-        if total_hits == 0:
-            return "neutral", 0
-        return primary, round(total_hits)
-
-    def _compute_intensity(self, text: str, kw_count: int, audio_duration_s: Optional[float]) -> float:
+    def _compute_intensity(self, text: str, _kw_count: int, audio_duration_s: Optional[float]) -> float:
         kw_hits = sum(text.count(kw) for kw in _INTENSITY_KEYWORDS)
         # 持续时间词额外加分（暗示慢性/严重）
         for dur in ["两周", "几个月", "一直", "每天", "总是", "长期", "很久"]:
@@ -215,6 +186,25 @@ class EmotionService:
             speed_factor = 0.5
 
         intensity = speed_factor * 0.3 + kw_factor * 0.7
+        return round(min(intensity, 1.0), 2)
+
+    def _compute_intensity_from_model(self, text_result: TextEmotionResult, text: str) -> float:
+        """ONNX 模式下：从模型概率计算强度，辅以关键词强度词。"""
+        negative_probs = [
+            text_result.all_emotions.get(e, 0.0)
+            for e in ("anxiety", "sadness", "anger", "fear", "stress", "confusion")
+        ]
+        model_factor = min(max(negative_probs), 1.0) if negative_probs else 0.5
+
+        # 辅以关键词强度词
+        kw_hits = sum(text.count(kw) for kw in _INTENSITY_KEYWORDS)
+        for dur in ["两周", "几个月", "一直", "每天", "总是", "长期", "很久"]:
+            if dur in text:
+                kw_hits += 1
+        kw_factor = min(kw_hits / 4.0, 1.0)
+
+        # 模型权重 0.6，关键词权重 0.4
+        intensity = model_factor * 0.6 + kw_factor * 0.4
         return round(min(intensity, 1.0), 2)
 
     def _compute_risk(self, primary_emotion: str, intensity: float, safety: dict) -> float:

@@ -39,7 +39,31 @@ def get_safety_service(settings: Settings) -> SafetyPort:
 
 
 def get_emotion_service(settings: Settings) -> EmotionPort:
-    return MockEmotionService() if settings.MOCK_EMOTION else EmotionService()
+    if settings.MOCK_EMOTION:
+        return MockEmotionService()
+
+    # 根据 EMOTION_ENGINE 选择文本情绪引擎
+    from modules.emotion.keyword_engine import KeywordEmotionEngine
+
+    engine = KeywordEmotionEngine()
+
+    if settings.EMOTION_ENGINE == "onnx":
+        try:
+            from modules.emotion.onnx_engine import ONNXEmotionEngine
+
+            tokenizer_path = settings.EMOTION_ONNX_TOKENIZER_PATH or ""
+            onnx_engine = ONNXEmotionEngine(
+                model_path=settings.EMOTION_ONNX_MODEL_PATH,
+                tokenizer_path=tokenizer_path or "",
+            )
+            if onnx_engine.is_ready:
+                engine = onnx_engine
+            else:
+                print("[FACTORY] ONNX engine not ready, falling back to keyword", flush=True)
+        except Exception as e:
+            print(f"[FACTORY] ONNX engine failed to load: {e}, falling back to keyword", flush=True)
+
+    return EmotionService(text_engine=engine)
 
 
 def get_router_service(settings: Settings) -> RouterPort:

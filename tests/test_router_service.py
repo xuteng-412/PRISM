@@ -72,7 +72,7 @@ class TestRulesLoading:
     def test_thresholds_reasonable(self):
         rules = json.loads(_RULES_PATH.read_text(encoding="utf-8"))
         t = rules["thresholds"]
-        assert 0.0 < t["knowledge_risk"] < t["crisis_risk"] <= 1.0
+        assert 0.0 < t["general_risk"] < t["knowledge_risk"] < t["crisis_risk"] <= 1.0
 
     def test_all_eight_emotions_defined(self):
         rules = json.loads(_RULES_PATH.read_text(encoding="utf-8"))
@@ -81,14 +81,17 @@ class TestRulesLoading:
 
 
 # ---------------------------------------------------------------------------
-# Risk 三段路由
+# Risk 四段路由
 # ---------------------------------------------------------------------------
 
 class TestRiskBandRouting:
-    """risk 值应正确映射到三个路由段位。"""
+    """risk 值应正确映射到四个路由段位。"""
+
+    def test_very_low_risk_routes_to_general(self, svc):
+        assert svc.route(_make_req(risk=0.05)).route == "general"
 
     def test_low_risk_routes_to_comfort(self, svc):
-        assert svc.route(_make_req(risk=0.1)).route == "comfort"
+        assert svc.route(_make_req(risk=0.2)).route == "comfort"
 
     def test_mid_risk_routes_to_knowledge(self, svc):
         assert svc.route(_make_req(risk=0.5)).route == "knowledge"
@@ -110,24 +113,34 @@ class TestThresholdBoundary:
     def test_risk_0_4_is_knowledge(self, svc):
         assert svc.route(_make_req(risk=0.4)).route == "knowledge"
 
+    def test_risk_0_15_is_comfort(self, svc):
+        assert svc.route(_make_req(risk=0.15)).route == "comfort"
+
+    def test_risk_0_05_is_general(self, svc):
+        assert svc.route(_make_req(risk=0.05)).route == "general"
+
 
 # ---------------------------------------------------------------------------
 # Safety 升段
 # ---------------------------------------------------------------------------
 
 class TestSafetyEscalation:
-    """safety.level=1 应将路由升一段。"""
+    """safety.level>=2 应将路由升一段。"""
 
-    def test_level_1_escalates_comfort_to_knowledge(self, svc):
-        result = svc.route(_make_req(risk=0.1, safety_level=1))
+    def test_level_2_escalates_general_to_comfort(self, svc):
+        result = svc.route(_make_req(risk=0.05, safety_level=2))
+        assert result.route == "comfort"
+
+    def test_level_2_escalates_comfort_to_knowledge(self, svc):
+        result = svc.route(_make_req(risk=0.2, safety_level=2))
         assert result.route == "knowledge"
 
-    def test_level_1_escalates_knowledge_to_crisis(self, svc):
-        result = svc.route(_make_req(risk=0.5, safety_level=1))
+    def test_level_2_escalates_knowledge_to_crisis(self, svc):
+        result = svc.route(_make_req(risk=0.5, safety_level=2))
         assert result.route == "crisis"
 
-    def test_level_1_on_crisis_stays_crisis(self, svc):
-        result = svc.route(_make_req(risk=0.8, safety_level=1))
+    def test_level_2_on_crisis_stays_crisis(self, svc):
+        result = svc.route(_make_req(risk=0.8, safety_level=2))
         assert result.route == "crisis"
 
 
@@ -196,7 +209,7 @@ class TestConfidence:
         assert result.confidence < 0.9
 
     def test_safety_escalate_reduces_confidence(self, svc):
-        result = svc.route(_make_req(risk=0.1, safety_level=1))
+        result = svc.route(_make_req(risk=0.2, safety_level=2))
         assert result.confidence < 1.0, f"safety 升段应扣分，实际 {result.confidence}"
 
     def test_mixed_signals_reduces_confidence(self, svc):
@@ -233,7 +246,7 @@ class TestReasonFormat:
 
     def test_meta_has_risk_level(self, svc):
         result = svc.route(_make_req(risk=0.5))
-        assert result.meta.get("risk_level") in ("low", "mid", "high")
+        assert result.meta.get("risk_level") in ("none", "low", "mid", "high")
 
     def test_meta_contains_required_fields(self, svc):
         result = svc.route(_make_req(risk=0.5))

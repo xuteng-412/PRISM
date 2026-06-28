@@ -1,0 +1,176 @@
+"""ONNX 文本情绪推理引擎。
+
+使用 ONNX Runtime 进行中文情绪分类推理，
+替代关键词匹配方案，支持语义级情绪判断和意图检测。
+
+未安装 onnxruntime 或模型文件不存在时，is_ready=False，
+调用方应回退到 KeywordEmotionEngine。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Dict, Optional
+
+import numpy as np
+
+from modules.emotion.base import IntentLabel, TextEmotionEngine, TextEmotionResult, _SUPPORTED_EMOTIONS
+
+# 默认标签映射：模型输出索引 → 契约情绪标签
+# 适配 ModelScope structbert 情绪分类模型（7 类：恐惧/愤怒/厌恶/喜好/悲伤/高兴/惊讶）
+_DEFAULT_LABEL_MAP: Dict[int, str] = {
+    0: "fear",       # 恐惧
+    1: "anger",      # 愤怒
+    2: "stress",     # 厌恶（近似映射）
+    3: "happiness",  # 喜好
+    4: "sadness",    # 悲伤
+    5: "happiness",  # 高兴（与喜好合并）
+    6: "anxiety",    # 惊讶 → anxiety（近似）
+    # 注意：此模型不产出 neutral、confusion 标签
+}
+
+# 意图检测规则
+_INFORMATION_PATTERNS = [
+    r"(什么是|什么叫|怎么|如何|为什么|是什么|有哪些|介绍|解释|说明|定义|含义|意思|区别|关系|分类)",
+    r"[?？]",
+]
+_EMOTION_PATTERNS = [
+    r"(我觉得|我感觉|我好|我很|我真|真的太|太.*了|啊$|呢$|吧$|心里|心口)",
+    r"(最近|一直|总是|老是|天天).*(?:焦虑|难过|伤心|烦|累|困|怕|慌|崩溃|绝望|堵|压抑)",
+    r"(睡不着|吃不下|没兴趣|不想|懒得|受不了|撑不住)",
+]
+
+
+class ONNXEmotionEngine:
+    """基于 ONNX 模型的中文文本情绪分类引擎。
+
+    使用前需先运行 scripts/download_emotion_model.py 下载并导出 ONNX 模型。
+    引擎加载失败时 is_ready=False，不影响服务启动（由 factory 降级）。
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        tokenizer_path: Optional[str] = None,
+        label_map: Optional[Dict[int, str]] = None,
+    ) -> None:
+        self._model_path = model_path
+        self._tokenizer_path = tokenizer_path or os.path.dirname(model_path)
+        self._label_map = label_map or _DEFAULT_LABEL_MAP
+        self._session = None
+        self._tokenizer = None
+        self._ready = False
+        self._load()
+
+    def _load(self) -> None:
+        """尝试加载 ONNX 会话和 tokenizer。失败时不抛异常。"""
+        try:
+            import onnxruntime as ort
+
+            if not os.path.exists(self._model_path):
+                return
+
+            sess_opts = ort.SessionOptions()
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_opts.intra_op_num_threads = 2  # Ryzen 9 8940: 2 线程避免过度竞争
+
+            self._session = ort.InferenceSession(
+                self._model_path,
+                sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+
+            from transformers import AutoTokenizer
+            self._tokenizer = AutoTokenizer.from_pretrained(self._tokenizer_path)
+            self._ready = True
+        except Exception:
+            self._ready = False
+
+    def predict(self, text: str) -> TextEmotionResult:
+        if not self._ready:
+            raise RuntimeError("ONNX engine not ready — model not loaded")
+
+        # Tokenize
+        inputs = self._tokenizer(
+            text,
+            return_tensors="np",
+            padding=True,
+            truncation=True,
+            max_length=128,
+        )
+
+        # ONNX 输入：convert_dtype + 确保 int64
+        onnx_inputs = {}
+        for k, v in inputs.items():
+            if hasattr(v, "numpy"):
+                v = v.numpy()
+            if hasattr(v, "dtype") and v.dtype != np.int64:
+                v = v.astype(np.int64)
+            onnx_inputs[k] = v
+
+        logits = self._session.run(None, onnx_inputs)[0]
+        probs = self._softmax(logits[0])
+
+        # 构建 all_emotions
+        n_labels = len(probs)
+        all_emotions: Dict[str, float] = {}
+        for i in range(n_labels):
+            label = self._label_map.get(i, "neutral")
+            all_emotions[label] = float(probs[i])
+
+        # 主情绪
+        primary_idx = int(probs.argmax())
+        primary = self._label_map.get(primary_idx, "neutral")
+        confidence = float(probs[primary_idx])
+
+        # 意图检测
+        intent = self._detect_intent(text, primary, confidence)
+
+        # 低置信度 + 信息提问 → 回退 neutral（模型无 neutral 分类时的补偿）
+        if confidence < 0.5 and intent == "information":
+            primary = "neutral"
+
+        return TextEmotionResult(
+            primary_emotion=primary,
+            confidence=round(confidence, 4),
+            all_emotions=all_emotions,
+            intent=intent,
+            hit_count=0,  # ONNX 模式下无关键词命中数
+            model_name="onnx_emotion_classifier",
+        )
+
+    def _detect_intent(self, text: str, primary: str, confidence: float) -> IntentLabel:
+        """基于规则 + 模型信号的意图检测。
+
+        优先检测信息提问（避免误入情绪干预），其次检测情感表达。
+        """
+        # 信息提问：疑问句式 → 即使有情绪词也不按情感处理
+        for pat in _INFORMATION_PATTERNS:
+            if re.search(pat, text):
+                return "information"
+
+        # 强情绪信号：高置信度负面情绪 + 第一人称
+        if primary in ("anxiety", "sadness", "anger", "fear", "stress") and confidence >= 0.5:
+            for pat in _EMOTION_PATTERNS:
+                if re.search(pat, text):
+                    return "emotion_expression"
+
+        # 纯中性 → 闲聊
+        if primary == "neutral" and confidence >= 0.6:
+            return "casual_chat"
+
+        return "unknown"
+
+    @staticmethod
+    def _softmax(x: np.ndarray) -> np.ndarray:
+        e_x = np.exp(x - np.max(x))
+        return e_x / e_x.sum()
+
+    @property
+    def model_name(self) -> str:
+        return "onnx_emotion_classifier"
+
+    @property
+    def is_ready(self) -> bool:
+        return self._ready

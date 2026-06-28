@@ -17,12 +17,15 @@
 管线第二阶段。对用户输入做情绪分析，产出统一的 `EmotionTags`。分析来源可为文本、语音音频、面部视频中的一路或多路，多路信号通过情绪融合层合并。
 
 ### 智能路由模块（Router Module）
-管线第三阶段。根据情绪标签的 risk、安全过滤结果的等级、以及情绪类型，将请求分派到三种干预分支之一：安抚（comfort）、知识（knowledge）、危机（crisis）。以 risk 为主要判断依据，安全等级和情绪类型作为修正因子。Router 无会话状态，只评判当前轮次。
+管线第三阶段。根据情绪标签的 risk、安全过滤结果的等级、以及情绪类型，将请求分派到四种干预分支之一：通用（general）、安抚（comfort）、知识（knowledge）、危机（crisis）。以 risk 为主要判断依据，安全等级和情绪类型作为修正因子。Router 无会话状态，只评判当前轮次。
 
 ## 路由子概念
 
+### 通用路由（General Route）
+无风险或不需干预场景的默认路径。侧重点为自然对话和信息回应，不使用共情模板或知识灌输。适用于 risk 极低、无明显情绪信号的信息提问、事实查询及日常闲聊。general 路由下 LLM 以助手身份正常回答，不强行将话题转向心理健康。
+
 ### 安抚路由（Comfort Route）
-低风险场景的默认干预路径。侧重点为共情倾听而非问题解决，不灌输知识或建议。适用于 risk 低且无明显危机信号的会话。
+低-中等风险场景的干预路径。侧重点为共情倾听而非问题解决，不灌输知识或建议。适用于 risk 在舒适区间内且无明显危机信号的会话。
 
 ### 知识路由（Knowledge Route）
 中等风险或需要认知干预的路径。侧重点为提供情绪管理知识、应对策略或信息澄清。适用于需要认知重评但尚未到达危机水平的情况。
@@ -31,7 +34,7 @@
 高风险场景的紧急干预路径。侧重点为安全保障、危机热线引导和即时情感支持。由 risk 高位、安全过滤等级触发升段、或两者叠加触发。被安全短路跳过的请求也直接命中此路由。
 
 ### 路由段位（Risk Band）
-以 risk 值为基础的三个路由区间，决定路由的基线方向。risk ≥ 危机阈值落入高危段（crisis），risk ≥ 知识阈值落入中危段（knowledge），其余为低位段（comfort）。段位由 risk 决定，情绪类型不能改变段位归属。
+以 risk 值为基础的四个路由区间，决定路由的基线方向。risk ≥ 危机阈值落入高危段（crisis），risk ≥ 知识阈值落入中危段（knowledge），risk ≥ 通用阈值落入低位段（comfort），其余为底段（general）。段位由 risk 决定，情绪类型不能改变段位归属。
 
 ### 情绪偏向（Emotion Bias）
 主情绪类型对路由方向的倾向性影响。在同一个风险段位内，某些情绪更适合特定干预路径（如焦虑适合安抚、困惑适合知识科普）。情绪偏向仅在本段位内生效，不跨段改变路由。
@@ -40,10 +43,10 @@
 Router 对分派决策的确定程度（0~1）。受 risk 与阈值的距离、安全等级是否触发升段、情绪偏向是否与段位方向冲突、以及多模态信号是否打架等因素影响。低置信度标识需要更保守的干预策略。
 
 ### 干预闭环模块（Intervention Module）
-管线第四阶段。根据路由决策生成对用户的回复，包含共情、建议和可选行动项。三种路由对应不同生成策略：crisis 走确定性话术模板，comfort 走 LLM 共情生成，knowledge 走 LLM + RAG 知识库检索。模块自身通过 SessionManager 拉取会话历史，不依赖管线传入上下文。
+管线第四阶段。根据路由决策生成对用户的回复，包含共情、建议和可选行动项。四种路由对应不同生成策略：general 走 LLM 自然回复（不强行转向心理健康），crisis 走确定性话术模板，comfort 走 LLM 共情生成，knowledge 走 LLM + RAG 知识库检索。模块自身通过 SessionManager 拉取会话历史，不依赖管线传入上下文。
 
 ### 干预回复生成器（InterventionReplyGenerator）
-干预模块的核心组件。接收管线结论（route / emotion / safety / user_text），按路由分支选择生成策略，组织 prompt 并调用 LLM 适配器产出回复文本。不执行自身的情绪分析或安全判断，管线结论为唯一权威输入。
+干预模块的核心组件。接收管线结论（route / emotion / safety / user_text），按路由分支选择生成策略（general / comfort / knowledge / crisis），组织 prompt 并调用 LLM 适配器产出回复文本。不执行自身的情绪分析或安全判断，管线结论为唯一权威输入。
 
 ### 危机话术模板（Crisis Template）
 预设的危机应急回复文本，按危机类型（suicide / violence / self_harm / crisis）分类。触发条件：路由为 crisis 或安全短路。危机模板为确定性话术，不经 LLM 生成，确保热线号码和安全引导语不被修改。模板来自 EmergencyPushService。
@@ -82,12 +85,25 @@ Router 对分派决策的确定程度（0~1）。受 risk 与阈值的距离、�
 - `intensity`：情绪强度，0~1，从语音特征（语速、关键词密度）计算
 - `risk`：风险值，0~1，结合安全过滤等级和情绪类别综合计算
 - `modality_notes`：各模态的附加元数据
+- `intent`：文本意图标签，取值为 information（信息提问）、emotion_expression（情感表达）、casual_chat（闲聊）或 unknown。仅文本情绪引擎产出，用于路由辅助判断
 
 ### 语音情绪（Audio Emotion）
 从音频信号中提取的情绪信息。使用 SenseVoice 模型从声学特征判断情绪类别，支持 GPU 推理。当音频不可用时以文本关键词做启发式回退。
 
 ### 文本情绪（Text Emotion）
-从文本内容中提取的情绪信息。有音频时作为语音情绪的辅助信号参与融合；无音频时作为唯一信号来源。
+从文本内容中提取的情绪信息。采用策略模式，可插拔不同引擎：默认关键词引擎（KeywordEmotionEngine）做零依赖关键词匹配；可选 ONNX 引擎（ONNXEmotionEngine）做语义级情绪分类和意图检测。有音频时作为语音情绪的辅助信号参与融合；无音频时作为唯一信号来源。详见 ADR 0010。
+
+### 文本情绪引擎（Text Emotion Engine）
+实现 `TextEmotionEngine` 协议的情绪分类组件，产出 `TextEmotionResult`（含主情绪、置信度、全标签分布、意图标签）。Factory 根据 `EMOTION_ENGINE` 配置选择引擎，ONNX 加载失败时自动降级为关键词引擎，保证服务永不因模型缺失而崩溃。
+
+### 意图检测（Intent Detection）
+区分用户输入意图的规则层，由文本情绪引擎产出 intent 标签：
+- **information**：信息提问（如"什么是利弊分析"、"怎么缓解焦虑"），触发疑问句式检测
+- **emotion_expression**：情感表达（如"我好难过"、"最近压力很大"），第一人称 + 高置信度情绪信号
+- **casual_chat**：日常闲聊，纯中性且无提问句式
+- **unknown**：无法判定，关键词引擎默认返回
+
+意图标签配合 risk 值参与路由决策：information + low risk 倾向于 general 路由而非 comfort。
 
 ### 视觉情绪（Visual Emotion）
 从视频帧中提取的面部表情信息。流程：视频 → 抽帧 → MediaPipe 人脸检测 → HSEmotion 推理（Ekman 7 类：angry / disgust / fear / happy / sad / surprise / neutral）→ 情绪标签映射转为契约 8 标签。多帧结果按时序加权聚合（靠后帧权重更高），无面部帧跳过，有效帧占比低于 30% 时整段视觉信号降级。
@@ -112,7 +128,7 @@ Router 对分派决策的确定程度（0~1）。受 risk 与阈值的距离、�
 - **Stub**：接口占位，标注了应接入的真实能力的位置。当 Stub 被替换为真实实现后即成为正式模块
 
 ### 契约（Contract）
-跨模块通信的 JSON 数据格式，定义在 `schemas/contracts/v1.py`。所有模块间传参必须遵循契约模型，变更需升级版本号并通知团队。当前版本 `1.3`。
+跨模块通信的 JSON 数据格式，定义在 `schemas/contracts/v1.py`。所有模块间传参必须遵循契约模型，变更需升级版本号并通知团队。当前版本 `1.4`。
 
 ### 视频预处理（Video Preprocessor）
 管线的前置步骤，负责将视频文件解构为管线可用的信号。流程：视频 → ffmpeg 分离音频 → 自适应抽帧（min(时长×1fps, 20) 帧）→ 每帧人脸检测 + 情绪推理 + 标签映射 → 时序加权聚合产出 `visual_emotion` → SenseVoice 一次推理产出 ASR 文本 + `audio_emotion`。输入为视频文件和可选的独立音频文件，输出为 text、audio_emotion、visual_emotion 三路信号。

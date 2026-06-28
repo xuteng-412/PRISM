@@ -48,7 +48,7 @@ def test_module_router_route(api_client: TestClient):
     payload = json.loads((_SAMPLES / "router_request.json").read_text(encoding="utf-8"))
     resp = api_client.post("/api/v1/modules/router/route", json=payload)
     assert resp.status_code == 200
-    assert resp.json().get("route") in ("comfort", "knowledge", "crisis")
+    assert resp.json().get("route") in ("general", "comfort", "knowledge", "crisis")
 
 
 def test_health_ping(api_client: TestClient):

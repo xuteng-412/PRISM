@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
-CONTRACT_VERSION = "1.3"
+CONTRACT_VERSION = "1.4"
 
 SUPPORTED_EMOTIONS = Literal[
     "neutral", "anxiety", "sadness", "anger",
@@ -78,6 +78,10 @@ class EmotionTags(BaseModel):
         default_factory=dict,
         description="音视频等模态附加信息",
     )
+    intent: Optional[str] = Field(
+        default=None,
+        description="文本意图：information（信息提问）、emotion_expression（情感表达）、casual_chat（闲聊）、unknown",
+    )
 
 
 class RouteRequest(BaseModel):
@@ -92,7 +96,7 @@ class RouteDecision(BaseModel):
     """智能路由模块 · 输出"""
 
     contract_version: str = Field(default=CONTRACT_VERSION)
-    route: Literal["comfort", "knowledge", "crisis"] = "comfort"
+    route: Literal["general", "comfort", "knowledge", "crisis"] = "general"
     reason: str = ""
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     meta: Dict[str, Any] = Field(default_factory=dict, description="路由决策元数据：风险段位、修正因子、信号冲突等")

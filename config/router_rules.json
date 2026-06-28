@@ -1,7 +1,8 @@
 {
   "thresholds": {
     "crisis_risk": 0.7,
-    "knowledge_risk": 0.4
+    "knowledge_risk": 0.4,
+    "general_risk": 0.15
   },
   "emotion_bias": {
     "neutral": {

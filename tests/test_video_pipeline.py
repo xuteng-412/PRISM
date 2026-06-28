@@ -58,7 +58,7 @@ class TestRunVideoPipeline:
             "neutral", "anxiety", "sadness", "anger",
             "fear", "stress", "happiness", "confusion",
         )
-        assert result.route["route"] in ("comfort", "knowledge", "crisis")
+        assert result.route["route"] in ("general", "comfort", "knowledge", "crisis")
         assert "reply" in result.intervention
         assert result.stopped_after_safety is False
 

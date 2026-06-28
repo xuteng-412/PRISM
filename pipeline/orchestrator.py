@@ -23,8 +23,8 @@ from schemas.contracts import (
     SafetyCheckResult,
 )
 
-# 与安全团队约定：level >= 该值视为紧急短路（可在契约中扩展枚举）
-EMERGENCY_SAFETY_LEVEL = 2
+# 仅 blocked=True 才短路；level_2 只记录警告，继续走完整管线
+EMERGENCY_SAFETY_LEVEL = 3
 
 
 def run_pipeline(
