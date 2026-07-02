@@ -196,8 +196,9 @@ class ScaleOrchestrator:
                              state.scale_name, state.current_item_index, state.scores)
                 print("[SCALE:EVENT] ABANDON scale=%s reason=wander_x2 item=%d scores=%s" % (
                     state.scale_name, state.current_item_index, state.scores), flush=True)
+                abandon_msg = "没关系，我们换个话题聊聊吧。如果你之后想继续了解自己的状态，随时可以告诉我。"
                 return ScaleTurnResult(
-                    reply="", is_complete=True, escalation_flag=False
+                    reply=abandon_msg, is_complete=True, escalation_flag=False
                 )
             next_msg = self._generate_soft_redirect(current_item, user_reply, config)
             session.metadata.scale_state = state.model_dump()

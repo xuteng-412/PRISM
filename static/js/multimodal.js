@@ -47,8 +47,8 @@ const STATE = {
     loading: false,
     abortController: null,
 
-    // TTS
-    ttsEnabled: true,
+    // TTS（默认关闭，用户手动开启）
+    ttsEnabled: false,
 
     // 录音
     mediaRecorder: null,
@@ -74,6 +74,8 @@ const newSessionBtn = document.getElementById('new-session-btn');
 
 const voiceBtn = document.getElementById('voice-btn');
 const cameraBtn = document.getElementById('camera-btn');
+const uploadBtn = document.getElementById('upload-btn');
+const fileInput = document.getElementById('file-input');
 const ttsToggle = document.getElementById('tts-toggle');
 const recordingOverlay = document.getElementById('recording-overlay');
 const stopRecordingBtn = document.getElementById('stop-recording-btn');
@@ -118,6 +120,9 @@ function initEventListeners() {
     stopRecordingBtn.addEventListener('click', stopRecording);
 
     cameraBtn.addEventListener('click', toggleCamera);
+
+    uploadBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', handleFileUpload);
 
     ttsToggle.addEventListener('click', toggleTTS);
 
@@ -326,14 +331,19 @@ async function sendMessage(messageOverride) {
                 '⚠️ 系统检测到高风险内容。如果您正处于危机中，请立即拨打心理援助热线：400-161-9995 或 120。',
                 false
             );
-        }
+            // safety_alert 已显示告警文案，不再重复添加 data.response
+        } else {
+            let audioBase64 = null;
+            if (STATE.ttsEnabled && data.response) {
+                audioBase64 = await fetchTTS(data.response);
+            }
 
-        let audioBase64 = null;
-        if (STATE.ttsEnabled && data.response) {
-            audioBase64 = await fetchTTS(data.response);
+            if (data.response) {
+                addMessage(data.response, false, audioBase64);
+            } else {
+                addMessage('抱歉，未能生成回复，请重试。', false);
+            }
         }
-
-        addMessage(data.response, false, audioBase64);
 
         if (data.emotion_analysis) {
             updateEmotionPanel(data.emotion_analysis);
@@ -434,7 +444,15 @@ async function startRecording() {
 
     } catch (error) {
         console.error('Error starting recording:', error);
-        alert('无法访问麦克风，请检查权限设置。');
+        if (error.name === 'NotAllowedError') {
+            alert('麦克风权限被拒绝。\n\n请在浏览器地址栏左侧点击锁/信息图标 → 开启麦克风权限，\n或在系统设置 → 隐私 → 麦克风中允许浏览器访问。');
+        } else if (error.name === 'NotFoundError') {
+            alert('未检测到麦克风设备，请检查麦克风是否已连接。');
+        } else if (error.name === 'NotReadableError') {
+            alert('麦克风被其他应用占用，请关闭其他正在使用麦克风的程序后重试。');
+        } else {
+            alert('无法访问麦克风：' + error.message);
+        }
     }
 }
 
@@ -465,7 +483,9 @@ async function handleSpeechToText(audioBlob) {
 
     try {
         const formData = new FormData();
-        formData.append('audio', audioBlob, 'recording.webm');
+        // 保留原始文件名（上传文件）或使用默认名（录音）
+        const blobName = audioBlob.name || 'recording.webm';
+        formData.append('audio', audioBlob, blobName);
 
         const response = await fetch(`${API_BASE}/multimodal/speech-to-text`, {
             method: 'POST',
@@ -524,7 +544,15 @@ async function startCamera() {
 
     } catch (error) {
         console.error('Error starting camera:', error);
-        alert('无法访问摄像头，请检查权限设置。');
+        if (error.name === 'NotAllowedError') {
+            alert('摄像头权限被拒绝。\n\n请在浏览器地址栏左侧点击锁/信息图标 → 开启摄像头权限，\n或在系统设置 → 隐私 → 摄像头中允许浏览器访问。');
+        } else if (error.name === 'NotFoundError') {
+            alert('未检测到摄像头设备，请检查摄像头是否已连接。');
+        } else if (error.name === 'NotReadableError') {
+            alert('摄像头被其他应用占用，请关闭其他正在使用摄像头的程序后重试。');
+        } else {
+            alert('无法访问摄像头：' + error.message);
+        }
     }
 }
 
@@ -614,6 +642,171 @@ function handleImageUpload(event) {
     event.target.value = '';
 }
 
+/**
+ * 文件上传处理：安全过滤 → 根据 MIME 类型分流
+ *   1. 先送安全端点检测
+ *   2. blocked → 显示安全告警，不继续处理
+ *   3. 通过 → 情绪识别 / 语音转文字
+ */
+async function handleFileUpload(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    const mime = file.type;
+    const name = file.name;
+    const typeLabel = mime.startsWith('image/') ? '图片'
+        : mime.startsWith('audio/') ? '音频' : '视频';
+    const safetyEndpoint = mime.startsWith('image/') ? 'image'
+        : mime.startsWith('audio/') ? 'audio' : 'video';
+
+    showTyping();
+    addMessage(`📎 上传${typeLabel}: ${name} (安全检测中...)`, true);
+
+    try {
+        // 1) 安全检测
+        const safetyResult = await checkFileSafety(file, safetyEndpoint);
+        if (!safetyResult) {
+            // 安全检测本身失败，让用户决定是否继续
+            hideTyping();
+            return;
+        }
+        if (safetyResult.blocked) {
+            hideTyping();
+            addMessage(
+                '⚠️ 系统检测到高风险内容，已阻止该文件的上传。如果您正处于危机中，请立即拨打心理援助热线：400-161-9995 或 120。',
+                false
+            );
+            event.target.value = '';
+            return;
+        }
+
+        // 2) 安全通过 → 统一走多模态情绪识别管线
+        if (mime.startsWith('image/') || mime.startsWith('audio/') || mime.startsWith('video/')) {
+            await sendMultimodalChat(file, mime, name);
+        } else {
+            hideTyping();
+            alert('不支持的文件格式，请上传图片、音频或视频文件。');
+        }
+    } catch (err) {
+        console.error('File upload error:', err);
+        hideTyping();
+        showError('文件处理失败，请重试。');
+    }
+
+    // 重置 input 以允许重复上传同一文件
+    event.target.value = '';
+}
+
+/**
+ * 调用后端安全检测端点
+ * @returns {Object|null} 安全检测结果，null 表示检测请求失败
+ */
+async function checkFileSafety(file, type) {
+    try {
+        const formData = new FormData();
+        formData.append(type, file, file.name);
+
+        const response = await fetch(`${API_BASE}/multimodal/safety/${type}`, {
+            method: 'POST',
+            body: formData
+        });
+
+        if (!response.ok) {
+            console.error(`Safety check failed: HTTP ${response.status}`);
+            return null;
+        }
+
+        const data = await response.json();
+        return data;
+
+    } catch (err) {
+        console.error('Safety check error:', err);
+        return null;
+    }
+}
+
+/**
+ * 统一多模态聊天：读取文件 → POST /multimodal/chat → 渲染响应
+ * 包含 ASR、音频/视觉情绪识别、情绪融合、干预管线
+ */
+async function sendMultimodalChat(file, mime, name) {
+    // 读取文件为 base64
+    const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (e) => resolve(e.target.result.split(',')[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+    });
+
+    // 根据 MIME 类型选字段
+    const fieldKey = mime.startsWith('image/') ? 'image_data'
+        : mime.startsWith('audio/') ? 'audio_data' : 'video_data';
+    const typeLabel = mime.startsWith('image/') ? '图片'
+        : mime.startsWith('audio/') ? '音频' : '视频';
+
+    setLoading(true);
+    showTyping();
+
+    try {
+        const body = {
+            session_id: STATE.sessionId,
+            [fieldKey]: base64,
+            use_emotion_llama: false,
+            emotion_pipeline_mode: 'sequential',
+        };
+
+        const response = await fetchWithTimeout(`${API_BASE}/multimodal/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        STATE.sessionId = data.session_id;
+        updateSessionStatus();
+        hideTyping();
+
+        // 显示转录文本（如有）
+        if (data.transcribed_text) {
+            addMessage(`🎤 ${data.transcribed_text}`, true);
+        }
+
+        // 显示 AI 回复
+        let audioBase64 = null;
+        if (STATE.ttsEnabled && data.response) {
+            audioBase64 = await fetchTTS(data.response);
+        }
+
+        if (data.response) {
+            addMessage(data.response, false, audioBase64);
+        } else {
+            addMessage('抱歉，未能生成回复，请重试。', false);
+        }
+
+        // 更新情绪面板
+        const emotionInfo = data.fused_emotion || data.emotion || data.audio_emotion || data.visual_emotion;
+        if (emotionInfo && emotionInfo.primary_emotion) {
+            updateEmotionPanel({
+                primary_emotion: emotionInfo.primary_emotion,
+                intensity: emotionInfo.confidence || 0
+            });
+        }
+
+    } catch (error) {
+        console.error('Multimodal chat error:', error);
+        hideTyping();
+        showError('多模态处理失败，请重试。');
+    } finally {
+        setLoading(false);
+    }
+}
+
+// 保留：文件上传后手动触发的图片情绪检测（不走聊天管线）
+// analyzeImageEmotion 仍可用于摄像头拍照场景
 
 // ============================================================
 // 情绪面板

@@ -69,7 +69,6 @@ class VideoSafetyFilter:
         evidence_dir: str = "evidence",
         filter_config_path: str = None,
         local_model_path: str = None,
-        model_type: str = "nsfw",
     ):
         """
         初始化视频安全过滤器
@@ -81,8 +80,7 @@ class VideoSafetyFilter:
             save_evidence: 是否保存证据
             evidence_dir: 证据存储目录
             filter_config_path: 敏感词库配置路径
-            local_model_path: 本地模型路径（默认 None 使用在线）
-            model_type: 帧检测模型类型 - "nsfw"（仅色情）或 "clip"（多类别零样本）
+            local_model_path: 本地 CLIP 模型路径（默认 None 使用在线）
         """
         self.save_evidence = save_evidence
         self.device = device
@@ -90,7 +88,6 @@ class VideoSafetyFilter:
         self.frame_fps = frame_fps
         self.filter_config_path = filter_config_path
         self.local_model_path = local_model_path
-        self.model_type = model_type
 
         # 将相对路径转为基于项目根的绝对路径，避免 CWD 不同导致路径错乱
         if evidence_dir and not os.path.isabs(evidence_dir):
@@ -114,7 +111,6 @@ class VideoSafetyFilter:
             detector_kwargs = dict(
                 device=device,
                 confidence_threshold=confidence_threshold,
-                model_type=model_type,
             )
             if local_model_path:
                 detector_kwargs["local_model_path"] = local_model_path
@@ -415,14 +411,10 @@ class VideoSafetyFilter:
         """
         storage = self.evidence_manager.get_storage_usage() if self.evidence_manager else {}
 
-        frame_detector_name = getattr(self.frame_detector, "model_name", None) if self.frame_detector else None
-        model_type = getattr(self.frame_detector, "model_type", "nsfw") if self.frame_detector else "nsfw"
-
         return {
             "device": self.device,
             "asr_backend": getattr(self.audio_processor, "_asr_backend", None) if self.audio_processor else None,
-            "frame_detector": frame_detector_name,
-            "model_type": model_type,
+            "frame_detector": "clip",
             "confidence_threshold": self.confidence_threshold,
             "save_evidence": self.save_evidence,
             "storage": storage
@@ -498,23 +490,19 @@ if __name__ == "__main__":
     print("=" * 60)
 
     # 初始化过滤器：优先读取 .env / 环境变量，否则交互式输入
-    _env_model_type = os.getenv("SAFETY_MODEL_TYPE", "")
-    _env_model_path = os.getenv("SAFETY_NSFW_MODEL_PATH", "")
+    _env_model_path = os.getenv("SAFETY_MODEL_PATH", "")
 
-    if _env_model_type or _env_model_path:
-        model_type = _env_model_type or "nsfw"
-        local_model = _env_model_path or None
-        print(f"\n从环境变量读取: model_type={model_type}, model_path={local_model}")
+    if _env_model_path:
+        local_model = _env_model_path
+        print("\n从环境变量读取: model_path=%s" % local_model)
     else:
-        local_model = input("\n输入本地 NSFW 模型路径（回车使用在线或本地默认）: ").strip() or None
-        model_type = input("模型类型 (nsfw/clip, 默认nsfw): ").strip() or "nsfw"
+        local_model = input("\n输入本地 CLIP 模型路径（回车使用在线模型）: ").strip() or None
 
     video_filter = VideoSafetyFilter(
         device="cuda",
         frame_fps=1.0,
         save_evidence=True,
         local_model_path=local_model,
-        model_type=model_type,
     )
 
     # 打印统计信息

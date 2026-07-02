@@ -94,7 +94,11 @@ class FakeLLM:
         self.last_messages = None
 
     def invoke(self, messages):
-        self.last_messages = messages
+        # LCEL ChatPromptTemplate produces ChatPromptValue; convert to list for test assertions
+        if hasattr(messages, 'to_messages'):
+            self.last_messages = messages.to_messages()
+        else:
+            self.last_messages = messages
         from langchain_core.messages import AIMessage
         return AIMessage(content=self.response)
 

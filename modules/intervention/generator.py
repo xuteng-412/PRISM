@@ -1,9 +1,11 @@
-"""InterventionReplyGenerator：prompt 构建 + LLM 调用，不执行自身情绪/安全分析"""
+"""InterventionReplyGenerator：LCEL 链式 prompt 构建 + LLM 调用"""
 
 from __future__ import annotations
 from typing import Optional, List, Dict, Any
 
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
 
 from schemas.contracts import InterventionRequest, InterventionResult
 
@@ -76,19 +78,28 @@ MAX_HISTORY_FOR_PROMPT = 10  # 注入 prompt 的最大历史轮数
 
 
 class InterventionReplyGenerator:
-    """回复生成器：管线结论 → prompt → LLM → InterventionResult"""
+    """回复生成器：管线结论 → LCEL chain → InterventionResult"""
 
     def __init__(self, llm=None, retriever=None, session_store=None):
-        """
-        Args:
-            llm: LLM 适配器，需要有 invoke(messages) -> AIMessage 方法
-            retriever: RAG 检索器，需要有 retrieve(query, top_k) -> List[str] 方法
-            session_store: 会话存储，需要有 get_session(session_id) -> TherapySessionMemory | None 方法
-                           默认使用 SessionManager
-        """
         self._llm = llm
         self._retriever = retriever
         self._session_store = session_store
+
+    # ── LCEL helper ─────────────────────────────────────────
+
+    def _invoke_chain(self, system_text: str, user_text: str) -> str:
+        """构建 LCEL 链：ChatPromptTemplate → LLM → StrOutputParser，返回纯文本回复。"""
+        chain = (
+            ChatPromptTemplate.from_messages([
+                ("system", system_text),
+                ("human", "{user_text}"),
+            ])
+            | RunnableLambda(lambda msgs: self._llm.invoke(msgs))
+            | StrOutputParser()
+        )
+        return chain.invoke({"user_text": user_text})
+
+    # ── session helpers (unchanged) ─────────────────────────
 
     def _get_session_store(self):
         if self._session_store is None:
@@ -97,20 +108,15 @@ class InterventionReplyGenerator:
         return self._session_store
 
     def _format_history(self, session_id: Optional[str]) -> str:
-        """从会话读取历史并格式化为 prompt 文本"""
         if not session_id:
             return "（无历史对话，这是第一轮）"
-
         try:
             session = self._get_session_store().get_session(session_id)
             history = session.get_history_for_prompt()
         except Exception:
             return "（无法获取对话历史）"
-
         if not history:
             return "（无历史对话，这是第一轮）"
-
-        # 只取最近 N 轮（每轮 = user + assistant 各一条）
         recent = history[-(MAX_HISTORY_FOR_PROMPT * 2):]
         lines = []
         for msg in recent:
@@ -119,7 +125,6 @@ class InterventionReplyGenerator:
         return "\n".join(lines)
 
     def _save_turn(self, session_id: Optional[str], user_text: str, ai_reply: str) -> None:
-        """将本轮对话写回会话存储"""
         if not session_id:
             return
         try:
@@ -127,70 +132,45 @@ class InterventionReplyGenerator:
             session.add_user_message(user_text)
             session.add_ai_message(ai_reply)
         except Exception:
-            pass  # 写回失败不影响主流程
+            pass
+
+    # ── generate methods ────────────────────────────────────
 
     def generate_comfort(self, req: InterventionRequest) -> InterventionResult:
         emotion = req.emotion or {}
-        history_text = self._format_history(req.session_id)
-        prompt_text = COMFORT_SYSTEM_PROMPT.format(
+        system_text = COMFORT_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
-            conversation_history=history_text,
+            conversation_history=self._format_history(req.session_id),
         )
-        messages = [
-            SystemMessage(content=prompt_text),
-            HumanMessage(content=req.user_text),
-        ]
-        response = self._llm.invoke(messages)
-        reply = response.content if hasattr(response, "content") else str(response)
-
-        # 本轮对话写回会话
+        reply = self._invoke_chain(system_text, req.user_text)
         self._save_turn(req.session_id, req.user_text, reply)
-
         return InterventionResult(
-            reply=reply,
-            empathy="",
-            suggestion="",
-            action_items=[],
-            chain_of_thought=None,
-            emergency_triggered=False,
+            reply=reply, empathy="", suggestion="", action_items=[],
+            chain_of_thought=None, emergency_triggered=False,
             meta={"implementation": "llm_comfort"},
         )
 
     def generate_general(self, req: InterventionRequest) -> InterventionResult:
-        """通用回复：无干预姿态，自然回答用户问题。"""
         emotion = req.emotion or {}
-        history_text = self._format_history(req.session_id)
-        prompt_text = GENERAL_SYSTEM_PROMPT.format(
+        system_text = GENERAL_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
-            conversation_history=history_text,
+            conversation_history=self._format_history(req.session_id),
         )
-        messages = [
-            SystemMessage(content=prompt_text),
-            HumanMessage(content=req.user_text),
-        ]
-        response = self._llm.invoke(messages)
-        reply = response.content if hasattr(response, "content") else str(response)
-
+        reply = self._invoke_chain(system_text, req.user_text)
         self._save_turn(req.session_id, req.user_text, reply)
-
         return InterventionResult(
-            reply=reply,
-            empathy="",
-            suggestion="",
-            action_items=[],
-            chain_of_thought=None,
-            emergency_triggered=False,
+            reply=reply, empathy="", suggestion="", action_items=[],
+            chain_of_thought=None, emergency_triggered=False,
             meta={"implementation": "llm_general"},
         )
 
     def generate_knowledge(self, req: InterventionRequest, enriched_query: str = None) -> InterventionResult:
         emotion = req.emotion or {}
 
-        # 构建检索查询：优先使用外部传入的 enriched_query（含量表反哺上下文）
         if enriched_query:
             query = enriched_query
         else:
@@ -198,40 +178,23 @@ class InterventionReplyGenerator:
             if emotion.get("primary_emotion"):
                 query = f"{emotion['primary_emotion']} {query}"
 
-        # RAG 检索
         docs = []
         if self._retriever:
             docs = self._retriever.retrieve(query, top_k=3)
-
         knowledge_text = "\n".join(f"- {d}" for d in docs) if docs else "（知识库暂无相关内容）"
 
-        history_text = self._format_history(req.session_id)
-        prompt_text = KNOWLEDGE_SYSTEM_PROMPT.format(
+        system_text = KNOWLEDGE_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
             retrieved_knowledge=knowledge_text,
-            conversation_history=history_text,
+            conversation_history=self._format_history(req.session_id),
         )
-        messages = [
-            SystemMessage(content=prompt_text),
-            HumanMessage(content=req.user_text),
-        ]
-        response = self._llm.invoke(messages)
-        reply = response.content if hasattr(response, "content") else str(response)
-
-        # 本轮对话写回会话
+        reply = self._invoke_chain(system_text, req.user_text)
         self._save_turn(req.session_id, req.user_text, reply)
-
         return InterventionResult(
-            reply=reply,
-            empathy="",
+            reply=reply, empathy="",
             suggestion=f"知识来源：基于检索到的 {len(docs)} 条心理学参考资料",
-            action_items=[],
-            chain_of_thought=None,
-            emergency_triggered=False,
-            meta={
-                "implementation": "llm_knowledge",
-                "retrieved_docs": len(docs),
-            },
+            action_items=[], chain_of_thought=None, emergency_triggered=False,
+            meta={"implementation": "llm_knowledge", "retrieved_docs": len(docs)},
         )

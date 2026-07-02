@@ -163,10 +163,10 @@ class DatabaseManager:
             return
             
         # 创建数据库引擎
-        # echo=True 会在控制台打印SQL语句，方便调试
+        # echo=False 关闭 SQLAlchemy 自带的 SQL 日志（由应用层日志统一管理）
         self.engine = create_engine(
             settings.DATABASE_URL,
-            echo=settings.DEBUG,
+            echo=False,
             pool_pre_ping=True,  # 每次连接前检查连接是否有效
             pool_recycle=3600,   # 连接回收时间（秒）
         )

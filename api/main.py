@@ -52,25 +52,32 @@ if settings.DEBUG:
     for _log_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         logging.getLogger(_log_name).setLevel(logging.DEBUG)
 
-# 压制噪音：Filter 屏蔽 SQLAlchemy 引擎 / httpx / httpcore / openai 的 INFO 以下日志
-class _NoiseFilter(logging.Filter):
-    _NOISY_PREFIXES = (
+# 直接压制噪音日志（此处可能在 uvicorn 配置日志之前执行并被覆盖，
+# 因此在 lifespan 启动事件中也会再次执行以确保生效）
+def _suppress_noisy_loggers():
+    """将第三方库的琐碎日志静音"""
+    for name in (
         "sqlalchemy.engine",
-        "httpx",
+        "sqlalchemy.engine.Engine",
+        "sqlalchemy.pool",
+        "sqlalchemy.pool.impl",
+        "watchfiles",
+        "watchfiles.main",
+        "jieba",
+        "chromadb",
+        "chromadb.config",
         "httpcore",
+        "httpcore.connection",
+        "httpcore.http11",
+        "httpx",
         "openai._base_client",
-    )
-    def filter(self, record):
-        if record.levelno < logging.WARNING:
-            for prefix in self._NOISY_PREFIXES:
-                if record.name.startswith(prefix):
-                    return False
-        return True
+        "urllib3",
+        "urllib3.connectionpool",
+    ):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
-# 加到根 handler 上，确保不管第三方库怎么设 handler 都生效
-for _h in logging.getLogger().handlers:
-    _h.addFilter(_NoiseFilter())
-
+# 模块加载时立即执行一次
+_suppress_noisy_loggers()
 
 # ==================== 应用生命周期管理 ====================
 # 使用lifespan上下文管理器处理启动和关闭事件
@@ -90,6 +97,9 @@ async def lifespan(app: FastAPI):
     3. 应用关闭时：执行yield之后的代码
     """
     # ===== 启动时执行 =====
+    # uvicorn 完全初始化后再次确保噪音日志已静音
+    _suppress_noisy_loggers()
+
     logger.info("心理咨询AI服务启动中...")
     logger.info(f"模型配置: {settings.MODEL_NAME}")
     logger.info(f"API基础URL: {settings.OPENAI_API_BASE}")

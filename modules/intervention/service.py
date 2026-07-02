@@ -81,6 +81,75 @@ class InterventionService:
     def intervene(self, req: InterventionRequest) -> InterventionResult:
         route = self._resolve_route(req)
 
+        # 量表进行中：不管路由走到哪，优先继续量表流程
+        session = self._get_session(req.session_id)
+        if session is not None:
+            scale_state = session.metadata.scale_state
+            if scale_state and scale_state.get("status") == "in_progress":
+                orch = self._get_orchestrator()
+                result = orch.process_turn(req.user_text, session)
+                if result.is_complete:
+                    completed = session.metadata.scale_state
+                    if completed and completed.get("status") == "completed":
+                        session.metadata.scale_history.append({
+                            "scale_name": completed.get("scale_name"),
+                            "total_score": completed.get("total_score"),
+                            "level": completed.get("level"),
+                            "escalation_flag": completed.get("escalation_flag", False),
+                        })
+
+                    # D10: 串行执行 — 检查 pending 队列，自动启动下一个量表
+                    remaining = (completed or {}).get("pending_scales", [])
+                    rejection_kw = ["不要", "先不谈", "太多了", "先不"]
+                    should_abandon = any(kw in req.user_text for kw in rejection_kw)
+                    if remaining and not should_abandon:
+                        next_scale = remaining[0]
+                        next_pending = remaining[1:]
+                        next_reply = orch.start(next_scale, session)
+                        if next_pending:
+                            ns = session.metadata.scale_state
+                            if ns:
+                                ns["pending_scales"] = next_pending
+                                session.metadata.scale_state = ns
+                        return InterventionResult(
+                            reply=result.reply + "\n\n" + next_reply,
+                            empathy="",
+                            suggestion="",
+                            action_items=[],
+                            chain_of_thought=None,
+                            emergency_triggered=result.escalation_flag,
+                            meta={
+                                "implementation": "scale_screening",
+                                "is_complete": False,
+                                "scale": next_scale,
+                                "level": result.level,
+                                "escalation_flag": result.escalation_flag,
+                            },
+                        )
+                    elif remaining and should_abandon:
+                        completed["pending_scales"] = []
+                        session.metadata.scale_state = completed
+                        for sn in remaining:
+                            session.metadata.scale_history.append({
+                                "scale_name": sn,
+                                "status": "abandoned",
+                            })
+
+                return InterventionResult(
+                    reply=result.reply,
+                    empathy="",
+                    suggestion="",
+                    action_items=[],
+                    chain_of_thought=None,
+                    emergency_triggered=result.escalation_flag,
+                    meta={
+                        "implementation": "scale_screening",
+                        "is_complete": result.is_complete,
+                        "level": result.level,
+                        "escalation_flag": result.escalation_flag,
+                    },
+                )
+
         # INTERVENTION TRACE — 分发分支
         print("[PIPELINE:TRACE] INTERVENTION dispatch → %s" % route, flush=True)
 
@@ -94,86 +163,14 @@ class InterventionService:
             return self._get_generator().generate_comfort(req)
 
         if route == "knowledge":
-            # 只有配置了真实 LLM 或显式注入 orchestrator 时才走量表筛查
-            has_scale = self._llm_adapter is not None or self._orchestrator is not None
-            session = self._get_session(req.session_id) if has_scale else None
-            orch = self._get_orchestrator() if has_scale else None
-
+            session = self._get_session(req.session_id)
+            orch = self._get_orchestrator()
             if session is not None and orch is not None:
-                # 1. 量表进行中：继续下一题
-                scale_state = session.metadata.scale_state
-                if scale_state and scale_state.get("status") == "in_progress":
-                    result = orch.process_turn(req.user_text, session)
-                    if result.is_complete:
-                        completed = session.metadata.scale_state
-                        if completed and completed.get("status") == "completed":
-                            session.metadata.scale_history.append({
-                                "scale_name": completed.get("scale_name"),
-                                "total_score": completed.get("total_score"),
-                                "level": completed.get("level"),
-                                "escalation_flag": completed.get("escalation_flag", False),
-                            })
-
-                        # D10: 串行执行 — 检查 pending 队列，自动启动下一个量表
-                        remaining = (completed or {}).get("pending_scales", [])
-                        rejection_kw = ["不要", "先不谈", "太多了", "先不"]
-                        should_abandon = any(kw in req.user_text for kw in rejection_kw)
-                        if remaining and not should_abandon:
-                            next_scale = remaining[0]
-                            next_pending = remaining[1:]
-                            next_reply = orch.start(next_scale, session)
-                            if next_pending:
-                                ns = session.metadata.scale_state
-                                if ns:
-                                    ns["pending_scales"] = next_pending
-                                    session.metadata.scale_state = ns
-                            return InterventionResult(
-                                reply=result.reply + "\n\n" + next_reply,
-                                empathy="",
-                                suggestion="",
-                                action_items=[],
-                                chain_of_thought=None,
-                                emergency_triggered=result.escalation_flag,
-                                meta={
-                                    "implementation": "scale_screening",
-                                    "is_complete": False,
-                                    "scale": next_scale,
-                                    "level": result.level,
-                                    "escalation_flag": result.escalation_flag,
-                                },
-                            )
-                        elif remaining and should_abandon:
-                            # 用户拒绝 → 放弃后续量表
-                            completed["pending_scales"] = []
-                            session.metadata.scale_state = completed
-                            # 标记后续量表为 abandoned
-                            for sn in remaining:
-                                session.metadata.scale_history.append({
-                                    "scale_name": sn,
-                                    "status": "abandoned",
-                                })
-
-                    return InterventionResult(
-                        reply=result.reply,
-                        empathy="",
-                        suggestion="",
-                        action_items=[],
-                        chain_of_thought=None,
-                        emergency_triggered=result.escalation_flag,
-                        meta={
-                            "implementation": "scale_screening",
-                            "is_complete": result.is_complete,
-                            "level": result.level,
-                            "escalation_flag": result.escalation_flag,
-                        },
-                    )
-
-                # 2. 可触发量表：LLM 语义匹配 → 列表，D10 串行执行
+                # 可触发量表：LLM 语义匹配 → 列表，D10 串行执行
                 triggered_scales = orch.should_trigger(req.user_text, req.emotion or {})
                 if triggered_scales:
                     scale_name = triggered_scales[0]
                     reply = orch.start(scale_name, session)
-                    # 剩余量表入 pending 队列
                     pending = triggered_scales[1:]
                     if pending:
                         state_raw = session.metadata.scale_state
@@ -190,7 +187,7 @@ class InterventionService:
                         meta={"implementation": "scale_screening", "status": "started", "scale": scale_name},
                     )
 
-            # 3. 默认：RAG + LLM（量表结果反哺知识检索）
+            # 默认：RAG + LLM（量表结果反哺知识检索）
             enriched_query = req.user_text
             if session is not None:
                 from modules.intervention.rag.scale_feedback import enrich_query_with_scale

@@ -23,6 +23,27 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/multimodal", tags=["multimodal"])
 _VIDEO_SUFFIX = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
 
+_MIME_TO_EXT = {
+    "video/mp4": ".mp4",
+    "video/x-msvideo": ".avi",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "video/webm": ".webm",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/flac": ".flac",
+}
+
+
+def _mime_to_ext(mime: str) -> str:
+    """MIME 类型 → 文件后缀，未知返回空字符串。"""
+    return _MIME_TO_EXT.get(mime, "")
+
 
 class SpeechToTextResponse(BaseModel):
     text: str
@@ -167,8 +188,16 @@ async def speech_to_text(
         from multimodal.asr import get_speech_recognizer
 
         audio_bytes = await audio.read()
+        # 根据上传文件的文件名或 MIME 类型推断后缀，支持视频文件（mp4 等）
+        suffix = ""
+        if audio.filename:
+            suffix = os.path.splitext(audio.filename)[1]
+        if not suffix and audio.content_type:
+            suffix = _mime_to_ext(audio.content_type)
+        if not suffix:
+            suffix = ".wav"
         recognizer = get_speech_recognizer()
-        result = recognizer.transcribe_bytes(audio_bytes, language=language)
+        result = recognizer.transcribe_bytes(audio_bytes, language=language, suffix=suffix)
         return SpeechToTextResponse(
             text=result.text,
             language=result.language,
@@ -458,13 +487,11 @@ def _get_video_safety_filter():
     if _video_safety_filter is None:
         from modules.safety.multimodal.video_safety_filter import VideoSafetyFilter
 
-        model_path = settings.SAFETY_NSFW_MODEL_PATH or None
-        model_type = getattr(settings, "SAFETY_MODEL_TYPE", "nsfw")
+        model_path = settings.SAFETY_MODEL_PATH or None
         _video_safety_filter = VideoSafetyFilter(
             device=settings.SAFETY_DEVICE,
             save_evidence=True,
             local_model_path=model_path,
-            model_type=model_type,
         )
     return _video_safety_filter
 
@@ -481,13 +508,11 @@ async def safety_check_image(image: UploadFile = File(..., description="图片�
         if frame is None:
             raise HTTPException(status_code=400, detail="无法解码图片")
 
-        model_path = settings.SAFETY_NSFW_MODEL_PATH or None
-        model_type = getattr(settings, "SAFETY_MODEL_TYPE", "nsfw")
+        model_path = settings.SAFETY_MODEL_PATH or None
         detector = FrameDetector(
             device=settings.SAFETY_DEVICE,
             confidence_threshold=0.5,
             local_model_path=model_path,
-            model_type=model_type,
         )
         detector._load_classifier()
         result = detector.detect_frame(frame)

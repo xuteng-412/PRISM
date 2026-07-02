@@ -4,9 +4,8 @@
   python scripts/build_knowledge_index.py
   python scripts/build_knowledge_index.py --dry-run  # 只打印统计，不建索引
 
-首次建索引时需确保 .env 中有百炼 API 配置：
-  OPENAI_API_KEY=your-key
-  OPENAI_API_BASE=https://dashscope.aliyuncs.com/compatible-mode/v1
+首次建索引时需确保 Ollama 已运行并拉取模型：
+  ollama pull nomic-embed-text
 """
 
 import json

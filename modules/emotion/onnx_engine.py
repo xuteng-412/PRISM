@@ -130,6 +130,8 @@ class ONNXEmotionEngine:
         # 低置信度 + 信息提问 → 回退 neutral（模型无 neutral 分类时的补偿）
         if confidence < 0.5 and intent == "information":
             primary = "neutral"
+            # 同步修正 all_emotions，否则融合时 anger 分布会反拉回错误的主情绪
+            all_emotions = {"neutral": 0.6, **{k: max(v * 0.3, 0.01) for k, v in all_emotions.items()}}
 
         return TextEmotionResult(
             primary_emotion=primary,

@@ -305,7 +305,7 @@ class TestWanderAbandon:
         # 第二次偏离
         result = orch.process_turn("今天吃什么好呢。", session)
         assert result.is_complete
-        assert result.reply == ""  # 静默，不回复
+        assert len(result.reply) > 0  # 放弃时有提示语，不再是空字符串
         state = session.metadata.scale_state
         assert state["status"] == "abandoned"
         assert state["wander_count"] >= 2

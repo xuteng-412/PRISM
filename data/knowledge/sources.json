@@ -58,8 +58,8 @@
     "public": 1.0
   },
   "embedding": {
-    "provider": "qianwen",
-    "model": "tongyi-embedding-vision-flash-2026-03-06",
-    "dimension": 1024
+    "provider": "ollama",
+    "model": "nomic-embed-text",
+    "dimension": 768
   }
 }

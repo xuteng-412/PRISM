@@ -274,8 +274,9 @@ class SpeechRecognizer:
         self,
         audio_bytes: bytes,
         language: Optional[str] = None,
+        suffix: str = ".wav",
     ) -> TranscriptionResult:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
             f.write(audio_bytes)
             temp_path = f.name
         try:

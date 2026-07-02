@@ -1,4 +1,4 @@
-"""百炼 Embedding API 封装"""
+"""OpenAI 兼容 Embedding API 封装（默认连接 Ollama 本地服务）"""
 
 from __future__ import annotations
 
@@ -12,7 +12,10 @@ logger = logging.getLogger(__name__)
 
 
 class QianwenEmbedding(EmbeddingFunction):
-    """百炼 (DashScope) Embedding API，实现 Chroma EmbeddingFunction 协议"""
+    """OpenAI 兼容 Embedding API 封装，实现 Chroma EmbeddingFunction 协议
+
+    默认连接 Ollama 本地服务（nomic-embed-text）。
+    也可通过 settings 切换为百炼 DashScope 等兼容 API。"""
 
     def __init__(
         self,
@@ -23,8 +26,8 @@ class QianwenEmbedding(EmbeddingFunction):
     ):
         from config.settings import settings
         self._client = openai.OpenAI(
-            api_key=api_key or settings.OPENAI_API_KEY,
-            base_url=api_base or settings.OPENAI_API_BASE,
+            api_key=api_key or settings.EMBEDDING_API_KEY,
+            base_url=api_base or settings.EMBEDDING_API_BASE,
         )
         self._model = model or settings.EMBEDDING_MODEL_NAME
         self._batch_size = batch_size
@@ -46,7 +49,7 @@ class QianwenEmbedding(EmbeddingFunction):
                 batch_vecs = [d.embedding for d in resp.data]
             except Exception:
                 logger.error("百炼 Embedding API 调用失败，回退到零向量", exc_info=True)
-                dim = self._dim or 1024
+                dim = self._dim or 768  # nomic-embed-text 默认 768 维
                 batch_vecs = [[0.0] * dim for _ in batch]
 
             if not batch_vecs:

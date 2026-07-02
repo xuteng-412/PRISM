@@ -26,6 +26,9 @@ dist/
 *.egg-info/
 pip-wheel-metadata/
 
+# Evidence (NSFW frames, sensitive)
+evidence/
+
 # Logs / runtime
 *.log
 logs/
@@ -70,6 +73,9 @@ data/knowledge/chroma_index/
 
 # Embedding models
 modules/safety/clip-vit-base-patch16/
+
+# NSFW detection model (large files, download separately)
+modules/safety/nsfw_image_detection/
 
 # NICE guidelines (HTML)
 nice_*.html
