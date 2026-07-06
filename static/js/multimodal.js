@@ -5,8 +5,6 @@
  * 功能：
  * 1. 文本消息发送（含超时控制、请求取消）
  * 2. 语音录制和识别 → 自动发送
- * 3. 摄像头拍照和情绪识别
- * 4. 图片上传情绪识别
  * 5. 语音回复播放（TTS）
  * 6. 暗色模式切换
  * 7. 安全告警响应
@@ -14,7 +12,6 @@
  * 对接后端 API（4 个端点）：
  *   POST /api/v1/chat                              — 文本聊天
  *   POST /api/v1/multimodal/speech-to-text         — 语音转文字
- *   POST /api/v1/multimodal/emotion-detect         — 图像情绪识别
  *   POST /api/v1/multimodal/text-to-speech/base64  — 文字转语音
  */
 
@@ -56,9 +53,6 @@ const STATE = {
     recordingStartTime: null,
     recordingTimer: null,
 
-    // 摄像头
-    cameraStream: null,
-    cameraActive: false,
 };
 
 
@@ -73,7 +67,7 @@ const sessionStatus = document.getElementById('session-status');
 const newSessionBtn = document.getElementById('new-session-btn');
 
 const voiceBtn = document.getElementById('voice-btn');
-const cameraBtn = document.getElementById('camera-btn');
+
 const uploadBtn = document.getElementById('upload-btn');
 const fileInput = document.getElementById('file-input');
 const ttsToggle = document.getElementById('tts-toggle');
@@ -88,9 +82,344 @@ const emotionType = document.getElementById('emotion-type');
 const intensityFill = document.getElementById('intensity-fill');
 const intensityValue = document.getElementById('intensity-value');
 
-const cameraPreview = document.getElementById('camera-preview');
-const cameraCanvas = document.getElementById('camera-canvas');
-const imageInput = document.getElementById('image-input');
+const profileBtn = document.getElementById('profile-btn');
+const profileOverlay = document.getElementById('profile-overlay');
+const closeProfileBtn = document.getElementById('close-profile-btn');
+const exportBtn = document.getElementById('export-btn');
+const exportPassword = document.getElementById('export-password');
+const exportStatus = document.getElementById('export-status');
+
+
+// ============================================================
+// 认证（登录/注册）
+// ============================================================
+const authOverlay = document.getElementById('auth-overlay');
+const loginForm = document.getElementById('login-form');
+const registerForm = document.getElementById('register-form');
+const loginError = document.getElementById('login-error');
+const registerError = document.getElementById('register-error');
+const userDisplay = document.getElementById('user-display');
+const logoutBtn = document.getElementById('logout-btn');
+
+// Tab 切换
+document.querySelectorAll('.auth-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+        document.querySelectorAll('.auth-tab').forEach(t => t.classList.remove('active'));
+        tab.classList.add('active');
+        const target = tab.dataset.tab;
+        loginForm.classList.toggle('hidden', target !== 'login');
+        registerForm.classList.toggle('hidden', target !== 'register');
+        loginError.classList.add('hidden');
+        registerError.classList.add('hidden');
+    });
+});
+
+// 登录
+loginForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    loginError.classList.add('hidden');
+    const btn = loginForm.querySelector('button');
+    btn.disabled = true;
+    btn.textContent = '登录中...';
+
+    try {
+        const resp = await fetch(`${API_BASE}/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                username: document.getElementById('login-username').value.trim(),
+                password: document.getElementById('login-password').value,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            loginError.textContent = data.detail || '登录失败';
+            loginError.classList.remove('hidden');
+            return;
+        }
+        localStorage.setItem('access_token', data.access_token);
+        localStorage.setItem('refresh_token', data.refresh_token);
+        localStorage.setItem('user_id', data.user_id);
+        onAuthSuccess();
+    } catch (err) {
+        loginError.textContent = '网络错误，请重试';
+        loginError.classList.remove('hidden');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '登录';
+    }
+});
+
+// 注册
+registerForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    registerError.classList.add('hidden');
+
+    const password = document.getElementById('register-password').value;
+    const confirm = document.getElementById('register-password-confirm').value;
+    if (password !== confirm) {
+        registerError.textContent = '两次密码不一致';
+        registerError.classList.remove('hidden');
+        return;
+    }
+
+    const btn = registerForm.querySelector('button');
+    btn.disabled = true;
+    btn.textContent = '注册中...';
+
+    try {
+        const displayName = document.getElementById('register-display-name').value.trim();
+        const body = {
+            username: document.getElementById('register-username').value.trim(),
+            password: password,
+        };
+        if (displayName) body.display_name = displayName;
+
+        const resp = await fetch(`${API_BASE}/auth/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            registerError.textContent = data.detail || '注册失败';
+            registerError.classList.remove('hidden');
+            return;
+        }
+        localStorage.setItem('access_token', data.access_token);
+        localStorage.setItem('refresh_token', data.refresh_token);
+        localStorage.setItem('user_id', data.user_id);
+        onAuthSuccess();
+    } catch (err) {
+        registerError.textContent = '网络错误，请重试';
+        registerError.classList.remove('hidden');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '注册';
+    }
+});
+
+function onAuthSuccess() {
+    authOverlay.classList.add('hidden');
+    fetchUserInfo();
+    // 同步知情同意到后端
+    if (localStorage.getItem(CONSENT_KEY) === 'true') {
+        fetch(`${API_BASE}/auth/consent`, {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ version: '1.0' })
+        }).catch(() => {});
+    }
+}
+
+function fetchUserInfo() {
+    fetch(`${API_BASE}/auth/me`, { headers: authHeaders() })
+        .then(r => {
+            if (r.status === 401) {
+                localStorage.removeItem('access_token');
+                localStorage.removeItem('refresh_token');
+                localStorage.removeItem('user_id');
+                authOverlay.classList.remove('hidden');
+                return null;
+            }
+            return r.json();
+        })
+        .then(user => {
+            if (!user) return;
+            const name = user.display_name || user.user_id || '';
+            userDisplay.textContent = name ? `👤 ${name.substring(0, 16)}` : '';
+            logoutBtn.classList.toggle('hidden', !name);
+        })
+        .catch(() => {});
+}
+
+function handleLogout() {
+    localStorage.removeItem('access_token');
+    localStorage.removeItem('refresh_token');
+    localStorage.removeItem('user_id');
+    // 不删 CONSENT_KEY — 知情同意在注册之前，与登录状态无关
+    userDisplay.textContent = '';
+    logoutBtn.classList.add('hidden');
+    authOverlay.classList.remove('hidden');
+    if (STATE.sessionId) {
+        STATE.sessionId = null;
+        updateSessionStatus();
+    }
+}
+
+function isLoggedIn() {
+    return !!localStorage.getItem('access_token');
+}
+
+// ============================================================
+// 知情同意
+// ============================================================
+const CONSENT_KEY = 'consent_given_v1';
+
+function showConsentModal() {
+    document.getElementById('consent-overlay').classList.remove('hidden');
+}
+
+function hideConsentModal() {
+    document.getElementById('consent-overlay').classList.add('hidden');
+}
+
+function onConsentAgree() {
+    localStorage.setItem(CONSENT_KEY, 'true');
+    hideConsentModal();
+
+    // 已登录则同步到后端
+    if (isLoggedIn()) {
+        fetch(`${API_BASE}/auth/consent`, {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ version: '1.0' })
+        }).catch(() => {});
+    }
+
+    // 同意后进入登录/注册
+    if (!isLoggedIn()) {
+        authOverlay.classList.remove('hidden');
+    }
+}
+
+function onConsentDisagree() {
+    document.querySelector('.consent-content').innerHTML =
+        '<p style="text-align:center;padding:20px">您需要同意知情同意书才能使用本服务。</p>' +
+        '<p style="text-align:center">如需继续，请刷新页面重新授权。</p>';
+    document.querySelector('.consent-buttons').innerHTML = '';
+}
+
+function authHeaders() {
+    const token = localStorage.getItem('access_token');
+    return token ? { 'Authorization': `Bearer ${token}` } : {};
+}
+
+async function refreshToken() {
+    const refresh = localStorage.getItem('refresh_token');
+    if (!refresh) return false;
+    try {
+        const resp = await fetch(`${API_BASE}/auth/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: refresh }),
+        });
+        if (!resp.ok) return false;
+        const data = await resp.json();
+        localStorage.setItem('access_token', data.access_token);
+        localStorage.setItem('refresh_token', data.refresh_token);
+        localStorage.setItem('user_id', data.user_id);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** 带自动 refresh 的 fetch。用法同 fetch()，自动附加 auth header，401 时尝试刷新。 */
+async function authFetch(url, options = {}) {
+    const headers = { ...(options.headers || {}), ...authHeaders() };
+    let resp = await fetch(url, { ...options, headers });
+
+    if (resp.status === 401) {
+        const ok = await refreshToken();
+        if (ok) {
+            // 用新 token 重试一次
+            const newHeaders = { ...(options.headers || {}), ...authHeaders() };
+            resp = await fetch(url, { ...options, headers: newHeaders });
+        } else {
+            // refresh 也失败 → 清理并回到登录页
+            localStorage.removeItem('access_token');
+            localStorage.removeItem('refresh_token');
+            localStorage.removeItem('user_id');
+            userDisplay.textContent = '';
+            logoutBtn.classList.add('hidden');
+            authOverlay.classList.remove('hidden');
+        }
+    }
+    return resp;
+}
+
+
+// ============================================================
+// 个人中心 & 数据导出
+// ============================================================
+async function openProfile() {
+    profileOverlay.classList.remove('hidden');
+    document.getElementById('export-status').classList.add('hidden');
+    document.getElementById('export-status').textContent = '';
+    exportPassword.value = '';
+
+    // 刷新用户信息
+    try {
+        const resp = await fetch(`${API_BASE}/auth/me`, { headers: authHeaders() });
+        if (resp.ok) {
+            const user = await resp.json();
+            document.getElementById('info-user-id').textContent = user.user_id || '-';
+            document.getElementById('info-display-name').textContent = user.display_name || '-';
+            const statusMap = { active: '正常', disabled: '已停用', deleted: '已注销' };
+            document.getElementById('info-status').textContent = statusMap[user.status] || user.status || '-';
+            document.getElementById('info-consent').textContent = user.consent_at ? '已签署' : '未签署';
+            document.getElementById('info-created').textContent = '-';
+        }
+    } catch (e) {
+        console.warn('Failed to fetch user profile:', e);
+    }
+}
+
+function closeProfile() {
+    profileOverlay.classList.add('hidden');
+}
+
+async function handleExport() {
+    const password = exportPassword.value.trim();
+    if (!password) {
+        showExportStatus('请输入密码', 'error');
+        return;
+    }
+
+    exportBtn.disabled = true;
+    exportStatus.classList.add('hidden');
+    exportStatus.textContent = '';
+
+    try {
+        const resp = await fetch(
+            `${API_BASE}/user/export?password=${encodeURIComponent(password)}`,
+            { headers: authHeaders() }
+        );
+
+        if (!resp.ok) {
+            const errData = await resp.json().catch(() => ({}));
+            const msg = errData.detail || `请求失败 (${resp.status})`;
+            showExportStatus(msg, 'error');
+            return;
+        }
+
+        const data = await resp.json();
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `personal_data_export_${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+
+        showExportStatus('数据导出成功，文件已下载。', 'success');
+        exportPassword.value = '';
+    } catch (e) {
+        console.error('Export error:', e);
+        showExportStatus('网络错误，请重试。', 'error');
+    } finally {
+        exportBtn.disabled = false;
+    }
+}
+
+function showExportStatus(message, type) {
+    exportStatus.textContent = message;
+    exportStatus.className = `export-status ${type}`;
+    exportStatus.classList.remove('hidden');
+}
 
 
 // ============================================================
@@ -100,6 +429,21 @@ document.addEventListener('DOMContentLoaded', () => {
     initEventListeners();
     updateTTSToggle();
     initDarkMode();
+
+    const consented = localStorage.getItem(CONSENT_KEY) === 'true';
+    const loggedIn = isLoggedIn();
+
+    if (consented && loggedIn) {
+        // 已同意 + 已登录 → 直接进聊天
+        authOverlay.classList.add('hidden');
+        fetchUserInfo();
+    } else if (!consented) {
+        // 未同意 → 先展示知情同意
+        showConsentModal();
+    } else {
+        // 已同意但未登录 → 展示登录
+        authOverlay.classList.remove('hidden');
+    }
 });
 
 function initEventListeners() {
@@ -119,8 +463,6 @@ function initEventListeners() {
     voiceBtn.addEventListener('click', toggleVoiceRecording);
     stopRecordingBtn.addEventListener('click', stopRecording);
 
-    cameraBtn.addEventListener('click', toggleCamera);
-
     uploadBtn.addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', handleFileUpload);
 
@@ -130,11 +472,28 @@ function initEventListeners() {
         emotionPanel.classList.remove('show');
     });
 
-    imageInput.addEventListener('change', handleImageUpload);
-
     const themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {
         themeBtn.addEventListener('click', toggleDarkMode);
+    }
+
+    // 知情同意按钮
+    const agreeBtn = document.getElementById('consent-agree-btn');
+    if (agreeBtn) agreeBtn.addEventListener('click', onConsentAgree);
+    const disagreeBtn = document.getElementById('consent-disagree-btn');
+    if (disagreeBtn) disagreeBtn.addEventListener('click', onConsentDisagree);
+
+    // 登录退出
+    if (logoutBtn) logoutBtn.addEventListener('click', handleLogout);
+
+    // 个人中心
+    if (profileBtn) profileBtn.addEventListener('click', openProfile);
+    if (closeProfileBtn) closeProfileBtn.addEventListener('click', closeProfile);
+    if (exportBtn) exportBtn.addEventListener('click', handleExport);
+    if (profileOverlay) {
+        profileOverlay.addEventListener('click', (e) => {
+            if (e.target === profileOverlay) closeProfile();
+        });
     }
 }
 
@@ -304,7 +663,7 @@ async function sendMessage(messageOverride) {
     try {
         const response = await fetchWithTimeout(`${API_BASE}/chat`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
             body: JSON.stringify({
                 message: message,
                 session_id: STATE.sessionId,
@@ -517,131 +876,6 @@ async function handleSpeechToText(audioBlob) {
     }
 }
 
-
-// ============================================================
-// 摄像头 & 视觉情绪识别
-// ============================================================
-async function toggleCamera() {
-    if (STATE.cameraStream) {
-        stopCamera();
-    } else {
-        await startCamera();
-    }
-}
-
-async function startCamera() {
-    try {
-        STATE.cameraStream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'user', width: 640, height: 480 }
-        });
-
-        cameraPreview.srcObject = STATE.cameraStream;
-        cameraPreview.classList.add('show');
-        cameraBtn.classList.add('active');
-
-        // 点击画面拍照并分析情绪
-        cameraPreview.addEventListener('click', captureAndAnalyze);
-
-    } catch (error) {
-        console.error('Error starting camera:', error);
-        if (error.name === 'NotAllowedError') {
-            alert('摄像头权限被拒绝。\n\n请在浏览器地址栏左侧点击锁/信息图标 → 开启摄像头权限，\n或在系统设置 → 隐私 → 摄像头中允许浏览器访问。');
-        } else if (error.name === 'NotFoundError') {
-            alert('未检测到摄像头设备，请检查摄像头是否已连接。');
-        } else if (error.name === 'NotReadableError') {
-            alert('摄像头被其他应用占用，请关闭其他正在使用摄像头的程序后重试。');
-        } else {
-            alert('无法访问摄像头：' + error.message);
-        }
-    }
-}
-
-function stopCamera() {
-    if (STATE.cameraStream) {
-        STATE.cameraStream.getTracks().forEach(track => track.stop());
-        STATE.cameraStream = null;
-    }
-    cameraPreview.classList.remove('show');
-    cameraBtn.classList.remove('active');
-    // 移除监听器防止重复绑定
-    cameraPreview.removeEventListener('click', captureAndAnalyze);
-}
-
-async function captureAndAnalyze() {
-    if (!STATE.cameraStream) return;
-
-    const context = cameraCanvas.getContext('2d');
-    cameraCanvas.width = cameraPreview.videoWidth;
-    cameraCanvas.height = cameraPreview.videoHeight;
-    context.drawImage(cameraPreview, 0, 0);
-
-    const imageData = cameraCanvas.toDataURL('image/jpeg', 0.8);
-    const base64Data = imageData.split(',')[1];
-
-    await analyzeImageEmotion(base64Data);
-}
-
-/**
- * 发送图片 base64 到后端情绪检测端点，更新面板
- * （摄像头拍照和文件上传共用此函数）
- */
-async function analyzeImageEmotion(base64Data) {
-    setLoading(true);
-    showTyping();
-
-    try {
-        const response = await fetch(`${API_BASE}/multimodal/emotion-detect`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ image_data: base64Data })
-        });
-
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-        }
-
-        const data = await response.json();
-
-        hideTyping();
-
-        if (data.face_detected) {
-            updateEmotionPanel({
-                primary_emotion: data.primary_emotion,
-                intensity: data.confidence
-            });
-
-            addMessage(
-                `📷 检测到情绪: ${emotionCNMap[data.primary_emotion] || data.primary_emotion} (${Math.round(data.confidence * 100)}%)`,
-                false
-            );
-        } else {
-            addMessage('📷 未检测到人脸，请确保面部在画面中。', false);
-        }
-
-    } catch (error) {
-        console.error('Emotion detect error:', error);
-        hideTyping();
-        showError('情绪识别失败，请重试。');
-    } finally {
-        setLoading(false);
-    }
-}
-
-function handleImageUpload(event) {
-    const file = event.target.files[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (e) => {
-        const base64Data = e.target.result.split(',')[1];
-        analyzeImageEmotion(base64Data);
-    };
-
-    reader.readAsDataURL(file);
-    // 重置 input 以允许重复上传同一文件
-    event.target.value = '';
-}
-
 /**
  * 文件上传处理：安全过滤 → 根据 MIME 类型分流
  *   1. 先送安全端点检测
@@ -751,8 +985,6 @@ async function sendMultimodalChat(file, mime, name) {
         const body = {
             session_id: STATE.sessionId,
             [fieldKey]: base64,
-            use_emotion_llama: false,
-            emotion_pipeline_mode: 'sequential',
         };
 
         const response = await fetchWithTimeout(`${API_BASE}/multimodal/chat`, {
@@ -805,9 +1037,6 @@ async function sendMultimodalChat(file, mime, name) {
     }
 }
 
-// 保留：文件上传后手动触发的图片情绪检测（不走聊天管线）
-// analyzeImageEmotion 仍可用于摄像头拍照场景
-
 // ============================================================
 // 情绪面板
 // ============================================================
@@ -852,7 +1081,7 @@ function createNewSession() {
             <p>请放心，我们的对话是保密的。你可以随时开始分享你的感受。</p>
             <div class="feature-tags">
                 <span class="tag">🎤 语音输入</span>
-                <span class="tag">📷 情绪识别</span>
+
                 <span class="tag">🔊 语音回复</span>
             </div>
         </div>

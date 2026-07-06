@@ -30,6 +30,17 @@ _DEFAULT_LABEL_MAP: Dict[int, str] = {
     # 注意：此模型不产出 neutral、confusion 标签
 }
 
+# -- 关键词复核：ONNX 模型无独立 anxiety 类，fear 类会吃掉"紧张焦虑"文本 --
+_ANXIETY_SIGNALS = [
+    "焦虑", "紧张", "担心", "不安", "心慌", "忐忑", "烦躁",
+    "社交恐惧", "社恐", "怯场", "胆怯",
+]
+_FEAR_SIGNALS = [
+    "恐惧", "恐怖", "惊悚", "毛骨悚然", "吓人", "噩梦",
+    "死亡", "自杀", "自残", "伤害", "暴力",
+]
+_NEG_PREFIX = r"(没有|不|并非|算不上|谈不上|没那么|不怎么|不太)"
+
 # 意图检测规则
 _INFORMATION_PATTERNS = [
     r"(什么是|什么叫|怎么|如何|为什么|是什么|有哪些|介绍|解释|说明|定义|含义|意思|区别|关系|分类)",
@@ -127,6 +138,10 @@ class ONNXEmotionEngine:
         # 意图检测
         intent = self._detect_intent(text, primary, confidence)
 
+        # 关键词复核：ONNX 模型无独立 anxiety 类，"紧张焦虑"文本常误入 fear
+        if primary == "fear":
+            primary = self._refine_fear_vs_anxiety(text, primary, all_emotions)
+
         # 低置信度 + 信息提问 → 回退 neutral（模型无 neutral 分类时的补偿）
         if confidence < 0.5 and intent == "information":
             primary = "neutral"
@@ -163,6 +178,29 @@ class ONNXEmotionEngine:
             return "casual_chat"
 
         return "unknown"
+
+    def _refine_fear_vs_anxiety(self, text: str, primary: str, all_emotions: dict) -> str:
+        """关键词复核：有焦虑信号 + 无恐惧硬信号 → fear 退回 anxiety。
+
+        只处理 ONNX 模型将"紧张焦虑"误分类为"恐惧"的场景，
+        有恐惧硬信号时保守保留 fear。
+        """
+        has_anx = self._has_signal(text, _ANXIETY_SIGNALS)
+        has_fear = self._has_signal(text, _FEAR_SIGNALS)
+        if has_anx and not has_fear:
+            all_emotions["anxiety"] = all_emotions.pop("fear", 0.0)
+            return "anxiety"
+        return primary
+
+    @staticmethod
+    def _has_signal(text: str, words: list) -> bool:
+        """任一信号词命中，且前面没有否定前缀。"""
+        for w in words:
+            if re.search(_NEG_PREFIX + re.escape(w), text):
+                continue
+            if w in text:
+                return True
+        return False
 
     @staticmethod
     def _softmax(x: np.ndarray) -> np.ndarray:

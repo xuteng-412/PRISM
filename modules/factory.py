@@ -8,11 +8,16 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Dict
 
 from config.settings import Settings
 from modules.emotion.mock import MockEmotionService
+
+logger = logging.getLogger(__name__)
 from modules.emotion.stub import EmotionService
 from modules.intervention.mock import MockInterventionService
 from modules.intervention.service import InterventionService
@@ -24,6 +29,10 @@ from modules.safety.stub import StubSafetyService
 from modules.ports import EmotionPort, InterventionPort, RouterPort, SafetyPort
 
 _RULES_PATH = str(Path(__file__).resolve().parent.parent / "config" / "router_rules.json")
+
+
+def _load_rules() -> Dict[str, Any]:
+    return json.loads(Path(_RULES_PATH).read_text(encoding="utf-8"))
 
 
 @dataclass
@@ -59,11 +68,13 @@ def get_emotion_service(settings: Settings) -> EmotionPort:
             if onnx_engine.is_ready:
                 engine = onnx_engine
             else:
-                print("[FACTORY] ONNX engine not ready, falling back to keyword", flush=True)
+                logger.warning("[FACTORY] ONNX engine not ready, falling back to keyword")
         except Exception as e:
-            print(f"[FACTORY] ONNX engine failed to load: {e}, falling back to keyword", flush=True)
+            logger.warning("[FACTORY] ONNX engine failed to load: %s, falling back to keyword", e)
 
-    return EmotionService(text_engine=engine)
+    rules = _load_rules()
+    risk_config = rules.get("risk_formula", {})
+    return EmotionService(text_engine=engine, risk_config=risk_config)
 
 
 def get_router_service(settings: Settings) -> RouterPort:

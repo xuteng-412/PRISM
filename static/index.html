@@ -21,7 +21,10 @@
                 <span class="badge">多模态</span>
             </div>
             <div class="session-info">
+                <span id="user-display" class="user-display"></span>
+                <button id="logout-btn" class="logout-btn hidden" title="退出登录">🚪</button>
                 <button id="theme-toggle" class="theme-toggle" title="切换暗色/亮色模式">🌙</button>
+                <button id="profile-btn" class="profile-btn" title="个人中心">👤</button>
                 <span id="session-status">会话: 未开始</span>
                 <button id="new-session-btn" class="btn-secondary">新会话</button>
             </div>
@@ -58,10 +61,6 @@
                     <span class="icon">🎤</span>
                     <span class="label">语音</span>
                 </button>
-                <button id="camera-btn" class="mm-btn" title="拍照识别情绪">
-                    <span class="icon">📷</span>
-                    <span class="label">情绪</span>
-                </button>
                 <button id="upload-btn" class="mm-btn" title="上传文件（图片/音频/视频）">
                     <span class="icon">📎</span>
                     <span class="label">文件</span>
@@ -75,7 +74,7 @@
             <div class="input-wrapper">
                 <textarea 
                     id="message-input" 
-                    placeholder="输入你的消息，或点击上方按钮使用语音/情绪识别..." 
+                    placeholder="输入你的消息，或点击上方按钮使用语音输入..."
                     rows="1"
                     maxlength="2000"
                 ></textarea>
@@ -84,7 +83,7 @@
                 </button>
             </div>
             <div class="input-hint">
-                按 Enter 发送，Shift+Enter 换行 | 支持语音输入和情绪识别
+                按 Enter 发送，Shift+Enter 换行 | 支持语音输入
             </div>
         </footer>
 
@@ -122,11 +121,98 @@
             </div>
         </div>
 
-        <video id="camera-preview" class="camera-preview" autoplay playsinline></video>
-        <canvas id="camera-canvas" style="display: none;"></canvas>
-        
-        <input type="file" id="image-input" accept="image/*" style="display: none;">
         <input type="file" id="file-input" accept="image/*,audio/*,video/*" style="display: none;">
+    </div>
+
+    <!-- 登录/注册弹窗 -->
+    <div class="auth-overlay" id="auth-overlay">
+        <div class="auth-modal">
+            <div class="auth-icon">🧠</div>
+            <h2>心理咨询AI助手</h2>
+            <div class="auth-tabs">
+                <button class="auth-tab active" data-tab="login">登录</button>
+                <button class="auth-tab" data-tab="register">注册</button>
+            </div>
+            <form id="login-form" class="auth-form">
+                <div class="auth-field">
+                    <input type="text" id="login-username" placeholder="用户名" autocomplete="username" required>
+                </div>
+                <div class="auth-field">
+                    <input type="password" id="login-password" placeholder="密码" autocomplete="current-password" required>
+                </div>
+                <p id="login-error" class="auth-error hidden"></p>
+                <button type="submit" class="auth-submit-btn">登录</button>
+            </form>
+            <form id="register-form" class="auth-form hidden">
+                <div class="auth-field">
+                    <input type="text" id="register-username" placeholder="用户名（至少3位）" autocomplete="off" required minlength="3">
+                </div>
+                <div class="auth-field">
+                    <input type="text" id="register-display-name" placeholder="昵称（选填）" autocomplete="off">
+                </div>
+                <div class="auth-field">
+                    <input type="password" id="register-password" placeholder="密码（至少6位）" autocomplete="new-password" required minlength="6">
+                </div>
+                <div class="auth-field">
+                    <input type="password" id="register-password-confirm" placeholder="确认密码" autocomplete="new-password" required>
+                </div>
+                <p id="register-error" class="auth-error hidden"></p>
+                <button type="submit" class="auth-submit-btn">注册</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- 知情同意弹窗 -->
+    <div class="consent-overlay hidden" id="consent-overlay">
+        <div class="consent-modal">
+            <div class="consent-icon">🛡️</div>
+            <h2>知情同意书</h2>
+            <div class="consent-content">
+                <p>欢迎使用心理咨询AI助手。在开始使用前，请阅读以下重要信息：</p>
+                <ul>
+                    <li><strong>AI 辅助工具声明</strong>：本系统为 AI 辅助心理支持工具，<em>不构成医疗诊断或治疗</em>。如有严重心理困扰，请寻求专业医疗机构帮助。</li>
+                    <li><strong>数据收集范围</strong>：我们会收集您主动提供的对话内容、情绪分析结果，用于为您提供个性化支持服务。</li>
+                    <li><strong>数据安全</strong>：您的对话内容经过加密存储，我们不会向第三方分享您的个人信息。</li>
+                    <li><strong>用户权利</strong>：您可以随时查看、导出或删除您的个人数据。相关功能可在设置页面找到。</li>
+                </ul>
+                <p class="consent-cta">点击"同意并继续"即表示您已理解并接受以上条款。</p>
+            </div>
+            <div class="consent-buttons">
+                <button id="consent-agree-btn" class="btn-primary">同意并继续</button>
+                <button id="consent-disagree-btn" class="btn-secondary-outline">不同意</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 个人中心弹窗 -->
+    <div class="profile-overlay hidden" id="profile-overlay">
+        <div class="profile-modal">
+            <div class="profile-header">
+                <h2>个人中心</h2>
+                <button id="close-profile-btn" class="close-btn">×</button>
+            </div>
+            <div class="profile-content">
+                <div class="profile-section">
+                    <h3>基本信息</h3>
+                    <div class="profile-info-grid" id="profile-info-grid">
+                        <div class="info-item"><span class="info-label">用户ID</span><span class="info-value" id="info-user-id">-</span></div>
+                        <div class="info-item"><span class="info-label">昵称</span><span class="info-value" id="info-display-name">-</span></div>
+                        <div class="info-item"><span class="info-label">账号状态</span><span class="info-value" id="info-status">-</span></div>
+                        <div class="info-item"><span class="info-label">知情同意</span><span class="info-value" id="info-consent">-</span></div>
+                        <div class="info-item"><span class="info-label">注册时间</span><span class="info-value" id="info-created">-</span></div>
+                    </div>
+                </div>
+                <div class="profile-section">
+                    <h3>数据导出</h3>
+                    <p class="profile-hint">导出您的全部个人数据（对话记录、情绪分析、安全标记等），格式为 JSON。</p>
+                    <div class="export-area">
+                        <input type="password" id="export-password" class="profile-input" placeholder="请输入密码确认身份" autocomplete="current-password">
+                        <button id="export-btn" class="btn-primary">导出数据</button>
+                    </div>
+                    <p id="export-status" class="export-status hidden"></p>
+                </div>
+            </div>
+        </div>
     </div>
 
     <script src="/static/js/multimodal.js?v=2"></script>

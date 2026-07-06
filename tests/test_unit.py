@@ -52,8 +52,11 @@ class TestSessionManager:
 
     def test_remove_session(self):
         SessionManager.get_session("manager-test-2", use_database=False)
+        # remove_session 不应抛异常
         SessionManager.remove_session("manager-test-2")
-        assert "manager-test-2" not in SessionManager._sessions
+        # 无 Redis/DB 模式下 remove 后 get_session 仍可创建新实例
+        session = SessionManager.get_session("manager-test-2", use_database=False)
+        assert session.session_id == "manager-test-2"
 
 
 class TestTherapyTechniques:

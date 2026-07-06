@@ -1,28 +1,92 @@
-version: '3.8'
+# =============================================================================
+# 生产 docker-compose.yml
+# =============================================================================
+# 启动:  docker compose -f docker/docker-compose.yml --env-file .env up -d
+# 停止:  docker compose -f docker/docker-compose.yml down
+# 查看:  docker compose -f docker/docker-compose.yml ps
+# =============================================================================
 
 services:
   therapy-agent:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    ports:
-      - "8000:8000"
+    image: therapy-agent:latest
+    restart: unless-stopped
     environment:
+      # LLM
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - OPENAI_API_BASE=${OPENAI_API_BASE:-http://host.docker.internal:8000/v1}
       - MODEL_NAME=${MODEL_NAME:-qwen2.5-7b-instruct}
+      - SCORING_MODEL_NAME=${SCORING_MODEL_NAME:-qwen-turbo}
+      # Database
+      - MYSQL_HOST=${MYSQL_HOST:-mysql}
+      - MYSQL_PORT=${MYSQL_PORT:-3306}
+      - MYSQL_USER=${MYSQL_USER:-root}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-prism_db}
+      - USE_DATABASE=${USE_DATABASE:-true}
+      # Redis
       - REDIS_URL=redis://redis:6379/0
+      # Encryption
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      # JWT
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      # Debug
+      - DEBUG=${DEBUG:-false}
+      # ASR / Emotion
+      - ASR_BACKEND=${ASR_BACKEND:-}
+      - EMOTION_ENGINE=${EMOTION_ENGINE:-keyword}
+      # Safety
+      - SAFETY_MODEL_PATH=${SAFETY_MODEL_PATH:-}
+      - SAFETY_NSFW_MODEL_PATH=${SAFETY_NSFW_MODEL_PATH:-}
+      - SAFETY_DEVICE=${SAFETY_DEVICE:-cpu}
+      # Mock switches
+      - MOCK_SAFETY=${MOCK_SAFETY:-false}
+      - MOCK_EMOTION=${MOCK_EMOTION:-false}
+      - MOCK_ROUTER=${MOCK_ROUTER:-false}
+      - MOCK_INTERVENTION=${MOCK_INTERVENTION:-false}
+      # Gunicorn worker 数量（默认由 gunicorn.conf.py 按 CPU 自动计算）
+      - GUNICORN_WORKERS=${GUNICORN_WORKERS:-}
+    expose:
+      - "8000"
     depends_on:
-      - redis
+      redis:
+        condition: service_started
+    tmpfs:
+      - /tmp:exec,size=256M
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      - "80:80"
     volumes:
-      - ../:/app
+      - ../nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../nginx/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      therapy-agent:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    restart: unless-stopped
+    expose:
+      - "6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
 
 volumes:
   redis_data:

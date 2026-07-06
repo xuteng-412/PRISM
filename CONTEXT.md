@@ -138,3 +138,46 @@ Router 对分派决策的确定程度（0~1）。受 risk 与阈值的距离、�
 
 ### 信号冲突仲裁（Signal Conflict Arbitration）
 情绪融合阶段对多路信号不一致的检测与惩罚机制。当文本、音频、视觉三路全部给出不同的 primary_emotion，且最高置信度不超过 0.6 时，判定为"高度不一致"，融合结果的置信度额外乘以 0.7。此机制利用信号冲突本身作为诊断信息，而非仅依赖单路置信度。
+
+## 用户体系
+
+### 用户（User）
+系统的自然人主体。一个真实自然人对应一个 user，user_id 为永久业务标识（UUID）。用户拥有多条会话、情绪记录、量表筛查记录和安全标记。用户与登录凭证解耦——user 是数据归属，credential 是认证方式。
+
+### 登录凭证（Credential）
+用户用于证明身份的方式。与 user_id 解耦，支持多种类型可插拔（password / phone / wechat 等），同一 user 可绑定多个 credential。当前首版使用账号+密码，后续可追加手机号、微信 openid 等，user_id 不变。
+
+### 访问令牌（Access Token）
+JWT，有效期 30 分钟。用户登录后获得，每次请求通过 `Authorization: Bearer <token>` header 携带。过期后用 refresh token 刷新。短有效期限制泄露影响窗口。
+
+### 刷新令牌（Refresh Token）
+JWT，有效期 30 天。仅用于换取新的 access token，不直接用于业务请求。服务端可吊销。
+
+### 账号软删除（Soft Delete）
+用户发起删除请求后，user.status 标记为 deleted，所有 token 立即吊销。30 天后悔期内可人工恢复；期满后定时任务物理删除所有关联数据（credentials、messages、emotion_records、scale_screenings、safety_flags）。
+
+### 用户数据导出（User Data Export）
+用户有权导出其全部个人数据（全部会话 + 情绪记录 + 量表筛查 + 安全标记历史），JSON 格式。导出需验证当前密码。前端个人信息页展示关键摘要（情绪趋势、量表历史），完整数据通过 `GET /api/v1/user/export` 下载。
+
+## 安全治理
+
+### 安全标记（Safety Flag）
+安全过滤模块产出的 level 值落库记录，独立于情绪记录。每条 flag 包含 level（0/1/2）、blocked、matched_terms 和是否已人审（reviewed）。level=1 的记录不再仅是日志行，而是有生命周期的可查询事件。
+
+### 安全标记累积规则（Safety Flag Accumulation Rule）
+纯规则自动化的安全升级机制。同一 user 在滑动时间窗口内 level=1 累计达到阈值次数，自动触发路由升段至 crisis。无需人工介入，人审接口预留。此规则弥补"无 7×24 值班"下 level=1 无人盯防的 gap。
+
+### 字段级加密（Field-Level Encryption）
+对数据库中敏感内容字段做 AES 加密后存储。加密范围：messages.content、emotion_records.context、safety_flags.matched_terms。元数据字段（session_id、user_id、emotion 标签名、risk 数值、时间戳）保持明文以支持索引和统计。密钥存于环境变量，不入代码、不入数据库、不入镜像。
+
+### 速率限制（Rate Limiting）
+基于 slowapi + Redis 的 per-user/per-IP 频率控制。默认 60 req/min/user；登录注册防暴力破解分别为 3/10 req/min/IP；昂贵操作（视频安全检测、TTS）更低。危机相关端点（emergency-push）永不限流。
+
+### 知情同意（Informed Consent）
+首次使用必须弹窗展示知情同意书，用户明确同意后方可使用。内容涵盖：AI 辅助工具的边界（非医疗诊断）、数据收集范围、用户权利（查看、导出、删除）。每条 AI 回复底部标注"AI 辅助回复，非医疗诊断"。
+
+### 结构化日志（Structured Logging）
+统一 logger 替代所有 print()。每条日志必须携带 request_id、user_id、session_id 用于关联追踪。三级分类：WARNING（用户不受影响）、ERROR（组件异常但服务可用）、CRITICAL（影响安全/危机判断，需主动 webhook 推送至钉钉/飞书）。
+
+### 操作手册（Runbook）
+一页 markdown 运维文档，覆盖：服务挂了如何重启、数据库连不上如何排查、依赖服务（LLM API）挂了如何处理、紧急停服流程。不设 7×24 值班，CRITICAL 告警次日人工审查。

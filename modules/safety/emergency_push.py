@@ -14,13 +14,15 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+import httpx
+
+from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -192,8 +194,12 @@ class EmergencyPushService:
     - 模拟 "120 救助 API" 调用（结构化日志输出）
     """
 
-    def __init__(self, cooldown_seconds: int = 300):
+    def __init__(self, cooldown_seconds: int = 300, enabled: bool = False,
+                 rescue_api_url: str = "", rescue_api_key: str = ""):
         self.cooldown_seconds = cooldown_seconds
+        self.enabled = enabled
+        self.rescue_api_url = rescue_api_url
+        self.rescue_api_key = rescue_api_key
         self.trigger_history: Dict[str, datetime] = {}
         self._push_count: int = 0
 
@@ -226,11 +232,11 @@ class EmergencyPushService:
         matched_terms: List[str],
         user_text: str,
     ) -> Dict[str, Any]:
-        """
-        模拟 "120 救助 API" 调用。
+        """调用救助 API（或 dry-run 日志输出）。
 
-        当前实现：结构化日志输出 + 返回模拟结果。
-        预留扩展：可替换为真实 HTTP POST 到救援系统或发送邮件/短信通知管理员。
+        由 EMERGENCY_PUSH_ENABLED 控制：
+        - False（默认）：仅结构化日志，不发起真实 HTTP 请求
+        - True：POST 到 EMERGENCY_RESCUE_API_URL，携带 API key
         """
         self._push_count += 1
         alert_id = f"EMG-{datetime.now().strftime('%Y%m%d%H%M%S')}-{self._push_count:04d}"
@@ -242,14 +248,13 @@ class EmergencyPushService:
             "matched_terms": matched_terms,
             "user_text_snippet": user_text[:200],
             "timestamp": datetime.now().isoformat(),
-            "action": "simulated_120_rescue_notification",
             "hotlines": [
                 "全国24小时心理危机干预热线：400-161-9995",
                 "急救电话：120",
             ],
         }
 
-        # ── 结构化日志（模拟 API 请求/响应） ──
+        # ── 结构化日志（始终输出） ──
         logger.warning(
             "========== 紧急推送触发 ==========\n"
             "  告警ID:     %(alert_id)s\n"
@@ -257,7 +262,7 @@ class EmergencyPushService:
             "  会话ID:     %(session)s\n"
             "  命中词:     %(terms)s\n"
             "  用户文本:   %(text)s\n"
-            "  [模拟] 120救助API 已通知\n"
+            "  模式:       %(mode)s\n"
             "=======================================",
             {
                 "alert_id": alert_id,
@@ -265,23 +270,45 @@ class EmergencyPushService:
                 "session": session_id,
                 "terms": matched_terms,
                 "text": user_text[:100],
+                "mode": "production" if self.enabled else "dry-run",
             },
         )
 
-        # 打印到控制台方便开发调试
-        print(f"\n{'='*50}")
-        print(f"[紧急推送] 告警ID: {alert_id}")
-        print(f"[紧急推送] 危机类型: {crisis_type}")
-        print(f"[紧急推送] 会话ID: {session_id}")
-        print(f"[紧急推送] 命中词: {matched_terms}")
-        print(f"[紧急推送] 模拟120救助API调用完成")
-        print(f"{'='*50}\n")
+        if not self.enabled or not self.rescue_api_url:
+            return {
+                "status": "dry_run_success",
+                "alert_id": alert_id,
+                "message": "dry-run 模式：已记录日志，未发起真实 API 调用",
+            }
 
-        return {
-            "status": "simulated_success",
-            "alert_id": alert_id,
-            "message": "模拟120救助API：已通知管理员 / 建议人工介入",
-        }
+        # ── 生产模式：真实 HTTP POST ──
+        try:
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.rescue_api_key}",
+            }
+            resp = httpx.post(
+                self.rescue_api_url,
+                json=payload,
+                headers=headers,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            logger.info("救助 API 调用成功: status=%s alert_id=%s", resp.status_code, alert_id)
+            return {
+                "status": "success",
+                "http_status": resp.status_code,
+                "alert_id": alert_id,
+                "message": "已通知救助系统",
+                "response": resp.json() if resp.text else {},
+            }
+        except httpx.HTTPError as exc:
+            logger.error("救助 API 调用失败: alert_id=%s error=%s", alert_id, exc)
+            return {
+                "status": "error",
+                "alert_id": alert_id,
+                "message": f"救助 API 调用失败: {exc}",
+            }
 
     # ── 主触发入口 ─────────────────────────────────────────
 
@@ -405,14 +432,21 @@ class EmergencyPushService:
 _push_service: Optional[EmergencyPushService] = None
 
 
-def get_emergency_push_service(
-    cooldown_seconds: int = 300,
-) -> EmergencyPushService:
-    """获取 EmergencyPushService 模块级单例"""
+def get_emergency_push_service() -> EmergencyPushService:
+    """获取 EmergencyPushService 模块级单例（从 settings 读取配置）"""
     global _push_service
     if _push_service is None:
-        _push_service = EmergencyPushService(cooldown_seconds=cooldown_seconds)
-        logger.info("EmergencyPushService 已初始化（冷却期=%ds）", cooldown_seconds)
+        _push_service = EmergencyPushService(
+            cooldown_seconds=settings.EMERGENCY_PUSH_COOLDOWN_SECONDS,
+            enabled=settings.EMERGENCY_PUSH_ENABLED,
+            rescue_api_url=settings.EMERGENCY_RESCUE_API_URL,
+            rescue_api_key=settings.EMERGENCY_RESCUE_API_KEY,
+        )
+        mode = "production" if settings.EMERGENCY_PUSH_ENABLED else "dry-run"
+        logger.info(
+            "EmergencyPushService 已初始化（冷却期=%ds, 模式=%s）",
+            settings.EMERGENCY_PUSH_COOLDOWN_SECONDS, mode,
+        )
     return _push_service
 
 

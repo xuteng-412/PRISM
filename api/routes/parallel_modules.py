@@ -12,7 +12,10 @@ import os
 import tempfile
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+
+from modules.auth_deps import get_current_user_id
+from modules.file_upload_security import validate_upload
 
 from config.settings import settings
 from modules.runtime import get_pipeline_services
@@ -32,12 +35,12 @@ router = APIRouter(prefix="/api/v1/modules", tags=["parallel-modules"])
 
 
 @router.post("/safety/check", response_model=SafetyCheckResult)
-def module_safety_check(body: SafetyCheckRequest) -> SafetyCheckResult:
+def module_safety_check(body: SafetyCheckRequest, user_id: str = Depends(get_current_user_id)) -> SafetyCheckResult:
     return get_pipeline_services(settings).safety.check(body)
 
 
 @router.post("/emotion/analyze", response_model=EmotionTags)
-def module_emotion_analyze(body: EmotionAnalyzeRequest) -> EmotionTags:
+def module_emotion_analyze(body: EmotionAnalyzeRequest, user_id: str = Depends(get_current_user_id)) -> EmotionTags:
     return get_pipeline_services(settings).emotion.analyze(body)
 
 
@@ -45,6 +48,7 @@ def module_emotion_analyze(body: EmotionAnalyzeRequest) -> EmotionTags:
 async def module_emotion_analyze_audio(
     audio: UploadFile = File(..., description="音频文件（wav/mp3/m4a 等）"),
     text: Optional[str] = Form(default="", description="可选的文本转录"),
+    user_id: str = Depends(get_current_user_id),
 ):
     """情绪分析 · 音频文件上传端。
 
@@ -53,6 +57,7 @@ async def module_emotion_analyze_audio(
     - 后台自动将文件存为临时文件，传给 EmotionService.analyze()
     - 分析完毕后清理临时文件
     """
+    await validate_upload(audio, category="audio")
     suffix = os.path.splitext(audio.filename or "audio")[1] or ".wav"
     data = await audio.read()
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
@@ -83,6 +88,7 @@ async def module_emotion_analyze_video(
     video: UploadFile = File(..., description="视频文件（mp4/avi/mov 等）"),
     audio: Optional[UploadFile] = File(default=None, description="可选独立音频文件"),
     text: Optional[str] = Form(default="", description="可选补充文本"),
+    user_id: str = Depends(get_current_user_id),
 ):
     """情绪分析 · 视频文件上传端。
 
@@ -95,6 +101,7 @@ async def module_emotion_analyze_video(
     from multimodal.video_preprocessor import VideoPreprocessor
 
     # 保存视频临时文件
+    await validate_upload(video, category="video")
     video_suffix = os.path.splitext(video.filename or "video.mp4")[1] or ".mp4"
     video_data = await video.read()
     video_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=video_suffix)
@@ -104,6 +111,7 @@ async def module_emotion_analyze_video(
     audio_path = None
     audio_tmp_path = None
     if audio:
+        await validate_upload(audio, category="audio")
         audio_suffix = os.path.splitext(audio.filename or "audio.wav")[1] or ".wav"
         audio_data = await audio.read()
         audio_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=audio_suffix)
@@ -149,11 +157,11 @@ async def module_emotion_analyze_video(
 
 
 @router.post("/router/route", response_model=RouteDecision)
-def module_router_route(body: RouteRequest) -> RouteDecision:
+def module_router_route(body: RouteRequest, user_id: str = Depends(get_current_user_id)) -> RouteDecision:
     return get_pipeline_services(settings).router.route(body)
 
 
 @router.post("/intervention/run", response_model=InterventionResult)
-def module_intervention_run(body: InterventionRequest) -> InterventionResult:
+def module_intervention_run(body: InterventionRequest, user_id: str = Depends(get_current_user_id)) -> InterventionResult:
     # 干预闭环单独调试入口（不经过 pipeline）。装配见 modules.runtime → factory.get_intervention_service。
     return get_pipeline_services(settings).intervention.intervene(body)

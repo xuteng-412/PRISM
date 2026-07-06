@@ -9,6 +9,8 @@ from typing import List, Optional
 
 from langchain_core.messages import SystemMessage, HumanMessage
 
+from modules.prompt_guard import wrap_user_text, INSTRUCTION_HIERARCHY_SUFFIX
+
 logger = logging.getLogger(__name__)
 
 CLASSIFIER_SYSTEM_PROMPT = """你是一个心理学知识库查询分类器。分析用户的问题，判断需要检索的知识来源和类别。
@@ -89,9 +91,10 @@ class QueryClassifier:
     def classify(self, query: str) -> QueryClassification:
         """分类用户查询，返回 QueryClassification"""
         try:
+            wrapped = wrap_user_text(query)
             messages = [
-                SystemMessage(content=CLASSIFIER_SYSTEM_PROMPT),
-                HumanMessage(content=query),
+                SystemMessage(content=CLASSIFIER_SYSTEM_PROMPT + INSTRUCTION_HIERARCHY_SUFFIX),
+                HumanMessage(content=wrapped),
             ]
             response = self._llm.invoke(messages)
             raw = response.content if hasattr(response, "content") else str(response)

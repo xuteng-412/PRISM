@@ -4,24 +4,26 @@ import base64
 import logging
 import os
 import tempfile
-from typing import Any, Dict, List, Literal, Optional, cast
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+
+from modules.auth_deps import get_current_user_id
+from modules.file_upload_security import validate_upload
+from modules.ai_disclaimer import apply_disclaimer
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from config.settings import settings
-from core.memory.session_memory import SessionManager
+from core.memory.session_memory import SessionManager, SessionOwnershipError
 from pipeline.orchestrator import run_pipeline
 from schemas.contracts.v1 import PipelineInput
 from multimodal.audio_emotion import get_audio_emotion_recognizer
 from multimodal.emotion import get_emotion_recognizer
-from multimodal.pipeline_emotion_llama import run_av_emotion_pipeline
 from multimodal.tts import TextToSpeech, get_tts
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/multimodal", tags=["multimodal"])
-_VIDEO_SUFFIX = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
 
 _MIME_TO_EXT = {
     "video/mp4": ".mp4",
@@ -52,19 +54,6 @@ class SpeechToTextResponse(BaseModel):
     confidence: float = 0.9
 
 
-class EmotionDetectRequest(BaseModel):
-    image_data: str
-
-
-class EmotionDetectResponse(BaseModel):
-    primary_emotion: str
-    confidence: float
-    all_emotions: Dict[str, float]
-    face_detected: bool
-    emotion_cn: str
-    model_name: Optional[str] = None
-
-
 class TextToSpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
     voice: Optional[str] = None
@@ -78,20 +67,6 @@ class MultimodalChatRequest(BaseModel):
     image_data: Optional[str] = None
     video_data: Optional[str] = None
     enable_tts: bool = True
-    use_emotion_llama: bool = False
-    emotion_pipeline_mode: str = "sequential"
-    emotion_llama_task: str = "emotion"
-
-
-class AVEmotionPipelineResponse(BaseModel):
-    transcript: str
-    language: str = ""
-    duration: float = 0.0
-    audio_emotion: Optional[Dict[str, Any]] = None
-    visual_emotion: Optional[Dict[str, Any]] = None
-    fused_emotion: Optional[Dict[str, Any]] = None
-    emotion_llama_text: Optional[str] = None
-    warnings: List[str] = Field(default_factory=list)
 
 
 class MultimodalChatResponse(BaseModel):
@@ -103,30 +78,6 @@ class MultimodalChatResponse(BaseModel):
     audio_emotion: Optional[Dict[str, Any]] = None
     fused_emotion: Optional[Dict[str, Any]] = None
     transcribed_text: Optional[str] = None
-    emotion_llama: Optional[Dict[str, Any]] = None
-
-
-async def _read_image_bytes(request: Request) -> bytes:
-    content_type = request.headers.get("content-type", "")
-    if "application/json" in content_type:
-        payload = await request.json()
-        image_data = payload.get("image_data") if isinstance(payload, dict) else None
-        if not image_data:
-            raise HTTPException(status_code=400, detail="Missing image_data")
-        if "," in image_data:
-            image_data = image_data.split(",", 1)[1]
-        return base64.b64decode(image_data)
-
-    form = await request.form()
-    image_file = form.get("image")
-    image_data = form.get("image_data")
-    if hasattr(image_file, "read"):
-        return await image_file.read()
-    if isinstance(image_data, str):
-        if "," in image_data:
-            image_data = image_data.split(",", 1)[1]
-        return base64.b64decode(image_data)
-    raise HTTPException(status_code=400, detail="Provide image file or image_data")
 
 
 async def _detect_visual_emotion(image_bytes: bytes) -> Dict[str, Any]:
@@ -183,10 +134,12 @@ def _build_emotion_context(
 async def speech_to_text(
     audio: UploadFile = File(..., description="音频文件"),
     language: Optional[str] = Form(default=None, description="语言代码"),
+    user_id: str = Depends(get_current_user_id),
 ):
     try:
         from multimodal.asr import get_speech_recognizer
 
+        await validate_upload(audio, category="audio")
         audio_bytes = await audio.read()
         # 根据上传文件的文件名或 MIME 类型推断后缀，支持视频文件（mp4 等）
         suffix = ""
@@ -209,66 +162,8 @@ async def speech_to_text(
         raise HTTPException(status_code=500, detail=f"语音识别失败: {exc}")
 
 
-@router.post("/pipeline/av-emotion", response_model=AVEmotionPipelineResponse)
-async def pipeline_av_emotion(
-    media: UploadFile = File(..., description="视频或音频文件"),
-    language: Optional[str] = Form(default=None, description="Whisper 语言代码"),
-    pipeline_mode: str = Form(default="sequential"),
-    llama_task: str = Form(default="emotion"),
-    skip_emotion_llama: bool = Form(default=False),
-):
-    if pipeline_mode not in ("sequential", "parallel"):
-        raise HTTPException(status_code=400, detail="pipeline_mode must be sequential or parallel")
-    if llama_task not in ("emotion", "reason"):
-        raise HTTPException(status_code=400, detail="llama_task must be emotion or reason")
-
-    suffix = os.path.splitext(media.filename or "upload")[1].lower() or ".bin"
-    data = await media.read()
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    try:
-        tmp.write(data)
-        tmp.close()
-        result = await run_av_emotion_pipeline(
-            media_path=os.path.abspath(tmp.name),
-            is_video=suffix in _VIDEO_SUFFIX,
-            language=language,
-            mode=cast(Literal["sequential", "parallel"], pipeline_mode),
-            llama_task=cast(Literal["emotion", "reason"], llama_task),
-            call_emotion_llama=not skip_emotion_llama,
-        )
-        return AVEmotionPipelineResponse(
-            transcript=result.transcript,
-            language=result.language,
-            duration=result.duration,
-            audio_emotion=result.audio_emotion,
-            visual_emotion=result.visual_emotion,
-            fused_emotion=result.fused_emotion,
-            emotion_llama_text=result.emotion_llama_text,
-            warnings=result.warnings,
-        )
-    finally:
-        if os.path.exists(tmp.name):
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
-
-
-@router.post("/emotion-detect", response_model=EmotionDetectResponse)
-async def detect_emotion(request: Request):
-    try:
-        image_bytes = await _read_image_bytes(request)
-        result = await _detect_visual_emotion(image_bytes)
-        return EmotionDetectResponse(**result)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("detect_emotion failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"情绪识别失败: {exc}")
-
-
 @router.post("/text-to-speech")
-async def text_to_speech(request: TextToSpeechRequest):
+async def text_to_speech(request: TextToSpeechRequest, user_id: str = Depends(get_current_user_id)):
     try:
         tts = get_tts(voice=request.voice)
         audio_bytes = await tts.synthesize_to_bytes(request.text, rate=request.rate)
@@ -283,7 +178,7 @@ async def text_to_speech(request: TextToSpeechRequest):
 
 
 @router.post("/text-to-speech/base64")
-async def text_to_speech_base64(request: TextToSpeechRequest):
+async def text_to_speech_base64(request: TextToSpeechRequest, user_id: str = Depends(get_current_user_id)):
     try:
         tts = get_tts(voice=request.voice)
         base64_audio = await tts.synthesize_to_base64(request.text, rate=request.rate)
@@ -294,7 +189,7 @@ async def text_to_speech_base64(request: TextToSpeechRequest):
 
 
 @router.post("/chat", response_model=MultimodalChatResponse)
-async def multimodal_chat(request: MultimodalChatRequest):
+async def multimodal_chat(request: MultimodalChatRequest, user_id: str = Depends(get_current_user_id)):
     try:
         from multimodal.asr import get_speech_recognizer
 
@@ -302,39 +197,47 @@ async def multimodal_chat(request: MultimodalChatRequest):
         audio_emotion_info: Optional[Dict[str, Any]] = None
         visual_emotion_info: Optional[Dict[str, Any]] = None
         fused_emotion_info: Optional[Dict[str, Any]] = None
-        emotion_llama_payload: Optional[Dict[str, Any]] = None
-
-        if request.use_emotion_llama and (request.video_data or request.audio_data):
-            media_bytes = _b64_decode(request.video_data or request.audio_data or "")
-            suffix = ".mp4" if request.video_data else ".mp3"
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        # 视频：提取音频并转录
+        if request.video_data and transcribed_text is None:
+            video_bytes = _b64_decode(request.video_data)
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_video:
+                tmp_video.write(video_bytes)
+                tmp_video.close()
+                temp_video_path = tmp_video.name
+            temp_audio_path = None
             try:
-                tmp.write(media_bytes)
-                tmp.close()
-                pipeline_result = await run_av_emotion_pipeline(
-                    media_path=os.path.abspath(tmp.name),
-                    is_video=bool(request.video_data),
-                    mode=cast(Literal["sequential", "parallel"], request.emotion_pipeline_mode),
-                    llama_task=cast(Literal["emotion", "reason"], request.emotion_llama_task),
-                    call_emotion_llama=True,
-                )
-                transcribed_text = pipeline_result.transcript
-                audio_emotion_info = pipeline_result.audio_emotion
-                visual_emotion_info = pipeline_result.visual_emotion
-                fused_emotion_info = pipeline_result.fused_emotion
-                emotion_llama_payload = {
-                    "text": pipeline_result.emotion_llama_text,
-                    "warnings": pipeline_result.warnings,
-                    "audio_emotion": audio_emotion_info,
-                    "visual_emotion": visual_emotion_info,
-                    "fused_emotion": fused_emotion_info,
-                    "language": pipeline_result.language,
-                    "duration": pipeline_result.duration,
-                }
-            finally:
-                if os.path.exists(tmp.name):
+                from modules.safety.multimodal.audio_processor import AudioProcessor
+                ap = AudioProcessor(device=settings.SAFETY_DEVICE)
+                temp_audio_path = ap.extract_audio(temp_video_path)
+                if temp_audio_path and os.path.exists(temp_audio_path):
+                    with open(temp_audio_path, 'rb') as f:
+                        audio_bytes_read = f.read()
+                    recognizer = get_speech_recognizer()
+                    asr_result = recognizer.transcribe_bytes(audio_bytes_read)
+                    transcribed_text = asr_result.text
                     try:
-                        os.unlink(tmp.name)
+                        audio_emotion = get_audio_emotion_recognizer().recognize(
+                            audio_path=temp_audio_path,
+                            transcript=transcribed_text or "",
+                        )
+                        audio_emotion_info = {
+                            "primary_emotion": audio_emotion.primary_emotion,
+                            "confidence": audio_emotion.confidence,
+                            "all_emotions": audio_emotion.all_emotions,
+                            "model_name": audio_emotion.model_name,
+                            "backend": audio_emotion.backend,
+                            "warnings": audio_emotion.warnings,
+                        }
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.warning("视频音频提取/转录失败: %s", e)
+            finally:
+                if os.path.exists(temp_video_path):
+                    os.unlink(temp_video_path)
+                if temp_audio_path and os.path.exists(temp_audio_path):
+                    try:
+                        os.unlink(temp_audio_path)
                     except OSError:
                         pass
 
@@ -377,10 +280,7 @@ async def multimodal_chat(request: MultimodalChatRequest):
 
         user_input = (request.text or transcribed_text or "").strip()
         if not user_input:
-            if emotion_llama_payload and emotion_llama_payload.get("text"):
-                user_input = "请结合下面的多模态情绪分析结果来回应来访者。"
-            else:
-                raise HTTPException(status_code=400, detail="请提供文本、音频或视频输入")
+            raise HTTPException(status_code=400, detail="请提供文本、音频或视频输入")
 
         emotion_context = _build_emotion_context(
             fused_emotion=fused_emotion_info,
@@ -390,15 +290,11 @@ async def multimodal_chat(request: MultimodalChatRequest):
         if emotion_context:
             user_input = f"[多模态情绪线索] {emotion_context}\n\n来访者表达: {user_input}"
 
-        if emotion_llama_payload and emotion_llama_payload.get("text"):
-            user_input = (
-                f"[Emotion-LLaMA 情绪解释]\n{emotion_llama_payload['text']}\n\n{user_input}"
-            )
-
-        session_id = request.session_id or SessionManager.create_session()
+        session_id = request.session_id or SessionManager.create_session(user_id=user_id)
 
         inp = PipelineInput(
             text=user_input,
+            user_id=user_id,
             session_id=session_id,
         )
         output = run_pipeline(inp)
@@ -413,14 +309,13 @@ async def multimodal_chat(request: MultimodalChatRequest):
 
         return MultimodalChatResponse(
             session_id=session_id,
-            response=reply,
+            response=apply_disclaimer(reply),
             audio_base64=audio_base64,
             emotion=fused_emotion_info or visual_emotion_info,
             visual_emotion=visual_emotion_info,
             audio_emotion=audio_emotion_info,
             fused_emotion=fused_emotion_info,
             transcribed_text=transcribed_text,
-            emotion_llama=emotion_llama_payload,
         )
     except HTTPException:
         raise
@@ -430,7 +325,7 @@ async def multimodal_chat(request: MultimodalChatRequest):
 
 
 @router.get("/voices")
-async def list_voices(language: str = "zh"):
+async def list_voices(language: str = "zh", user_id: str = Depends(get_current_user_id)):
     try:
         voices = await TextToSpeech.list_voices(language)
         return {
@@ -488,20 +383,23 @@ def _get_video_safety_filter():
         from modules.safety.multimodal.video_safety_filter import VideoSafetyFilter
 
         model_path = settings.SAFETY_MODEL_PATH or None
+        nsfw_model_path = settings.SAFETY_NSFW_MODEL_PATH or None
         _video_safety_filter = VideoSafetyFilter(
             device=settings.SAFETY_DEVICE,
             save_evidence=True,
             local_model_path=model_path,
+            nsfw_model_path=nsfw_model_path,
         )
     return _video_safety_filter
 
 
 @router.post("/safety/image", response_model=ImageSafetyResponse)
-async def safety_check_image(image: UploadFile = File(..., description="图片文件")):
+async def safety_check_image(image: UploadFile = File(..., description="图片文件"), user_id: str = Depends(get_current_user_id)):
     try:
         import cv2, numpy as np
         from modules.safety.multimodal.frame_detector_local import FrameDetector
 
+        await validate_upload(image, category="image")
         data = await image.read()
         nparr = np.frombuffer(data, np.uint8)
         frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
@@ -509,10 +407,12 @@ async def safety_check_image(image: UploadFile = File(..., description="图片�
             raise HTTPException(status_code=400, detail="无法解码图片")
 
         model_path = settings.SAFETY_MODEL_PATH or None
+        nsfw_model_path = settings.SAFETY_NSFW_MODEL_PATH or None
         detector = FrameDetector(
             device=settings.SAFETY_DEVICE,
-            confidence_threshold=0.5,
+            confidence_threshold=0.75,
             local_model_path=model_path,
+            nsfw_model_path=nsfw_model_path,
         )
         detector._load_classifier()
         result = detector.detect_frame(frame)
@@ -534,10 +434,11 @@ async def safety_check_image(image: UploadFile = File(..., description="图片�
 
 
 @router.post("/safety/audio", response_model=AudioSafetyResponse)
-async def safety_check_audio(audio: UploadFile = File(..., description="音频文件")):
+async def safety_check_audio(audio: UploadFile = File(..., description="音频文件"), user_id: str = Depends(get_current_user_id)):
     try:
         from modules.safety.multimodal.audio_processor import AudioProcessor
 
+        await validate_upload(audio, category="audio")
         suffix = os.path.splitext(audio.filename or "audio")[1] or ".wav"
         data = await audio.read()
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
@@ -577,8 +478,9 @@ async def safety_check_audio(audio: UploadFile = File(..., description="音频�
 
 
 @router.post("/safety/video", response_model=VideoSafetyResponse)
-async def safety_check_video(video: UploadFile = File(..., description="视频文件")):
+async def safety_check_video(video: UploadFile = File(..., description="视频文件"), user_id: str = Depends(get_current_user_id)):
     try:
+        await validate_upload(video, category="video")
         suffix = os.path.splitext(video.filename or "video")[1] or ".mp4"
         data = await video.read()
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
@@ -637,7 +539,7 @@ class EmergencyPushHistoryResponse(BaseModel):
 
 
 @router.post("/safety/emergency-push", response_model=EmergencyPushResponse)
-async def trigger_emergency_push(body: EmergencyPushRequest):
+async def trigger_emergency_push(body: EmergencyPushRequest, user_id: str = Depends(get_current_user_id)):
     """手动触发紧急推送（测试/管理用）。
 
     当高危关键词被检测到时，返回对应的危机话术模板，
@@ -660,7 +562,7 @@ async def trigger_emergency_push(body: EmergencyPushRequest):
 
 
 @router.get("/safety/emergency-push/history", response_model=EmergencyPushHistoryResponse)
-async def get_emergency_push_history(session_id: Optional[str] = None):
+async def get_emergency_push_history(session_id: Optional[str] = None, user_id: str = Depends(get_current_user_id)):
     """查询紧急推送触发历史。
 
     不传 session_id 则返回所有会话的触发时间；
@@ -681,7 +583,7 @@ async def get_emergency_push_history(session_id: Optional[str] = None):
 
 
 @router.delete("/safety/emergency-push/reset")
-async def reset_emergency_push_cooldown(session_id: str):
+async def reset_emergency_push_cooldown(session_id: str, user_id: str = Depends(get_current_user_id)):
     """重置某会话的紧急推送冷却期，使其可立即再次触发（管理操作用）。"""
     try:
         from modules.safety.emergency_push import get_emergency_push_service
@@ -696,3 +598,58 @@ async def reset_emergency_push_cooldown(session_id: str):
     except Exception as exc:
         logger.error("reset_emergency_push_cooldown failed: %s", exc)
         raise HTTPException(status_code=500, detail=f"重置冷却期失败: {exc}")
+
+
+# ==================== 人审接口 ====================
+
+class SafetyFlagItem(BaseModel):
+    id: int
+    user_id: str
+    session_id: str
+    level: int
+    blocked: bool
+    matched_terms: List[str]
+    reviewed: bool
+    reviewed_by: Optional[str] = None
+    reviewed_at: Optional[str] = None
+    created_at: Optional[str] = None
+
+
+class ReviewRequest(BaseModel):
+    reviewed_by: str = Field(default="admin", description="审核人标识")
+
+
+@router.get("/safety/flags/pending", response_model=List[SafetyFlagItem])
+async def list_pending_safety_flags(
+    user_id_filter: Optional[str] = Query(default=None, description="按用户 ID 过滤"),
+    limit: int = Query(default=50, ge=1, le=200),
+    user_id: str = Depends(get_current_user_id),
+):
+    """列出待人审的安全标记（管理员接口）。"""
+    try:
+        from modules.safety.flag_recorder import SafetyFlagRecorder
+
+        recorder = SafetyFlagRecorder()
+        flags = recorder.list_pending_review(user_id=user_id_filter, limit=limit)
+        return [SafetyFlagItem(**f) for f in flags]
+    except Exception as exc:
+        logger.error("list_pending_safety_flags failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"查询失败: {exc}")
+
+
+@router.post("/safety/flags/{flag_id}/review")
+async def mark_safety_flag_reviewed(
+    flag_id: int,
+    body: ReviewRequest = ReviewRequest(),
+    user_id: str = Depends(get_current_user_id),
+):
+    """将一条安全标记标记为"已人审"（管理员接口）。"""
+    try:
+        from modules.safety.flag_recorder import SafetyFlagRecorder
+
+        recorder = SafetyFlagRecorder()
+        ok = recorder.mark_reviewed(flag_id, reviewed_by=body.reviewed_by)
+        return {"success": ok, "flag_id": flag_id}
+    except Exception as exc:
+        logger.error("mark_safety_flag_reviewed failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"审核失败: {exc}")

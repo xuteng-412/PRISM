@@ -1,4 +1,4 @@
-"""ScaleOrchestrator：量表生命周期管理
+"""ScaleOrchestrator:量表生命周期管理
 
 触发 → 施测 → 计分 → 完成/放弃。LLM 和 Scorer 由外部注入。
 """
@@ -15,6 +15,7 @@ from modules.intervention.scale.models import (
     ScaleTurnResult,
 )
 from modules.intervention.scale.scorer import ScaleScorer
+from modules.prompt_guard import wrap_user_text, INSTRUCTION_HIERARCHY_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ _SCALES_DIR = os.path.join(
 )
 
 # D5: LLM 语义量表选择 prompt
-SCALE_SELECTION_PROMPT = """你是心理评估专家。根据用户发言判断是否需要量表筛查，并推荐最匹配的量表。
+SCALE_SELECTION_PROMPT = """你是心理评估专家。根据用户发言判断是否需要量表筛查,并推荐最匹配的量表。
 
 ## 可用量表
 {scale_catalog}
@@ -41,22 +42,22 @@ SCALE_SELECTION_PROMPT = """你是心理评估专家。根据用户发言判断�
 ## 用户发言
 {user_text}
 
-## 输出格式（严格 JSON，不要其他文字）
+## 输出格式（严格 JSON,不要其他文字）
 {{"trigger": true/false, "scales": ["量表名"], "reason": "简短判断依据"}}"""
 
-# Prompt：将量表维度转化为自然对话提问
-QUESTION_PROMPT = """你是一位温暖的心理咨询师，正在和用户进行自然对话。
+# Prompt:将量表维度转化为自然对话提问
+QUESTION_PROMPT = """你是一位温暖的心理咨询师,正在和用户进行自然对话。
 
 ## 你想了解的维度
-- 症状维度：{dimension}
-- 症状范围：{concept}
+- 症状维度:{dimension}
+- 症状范围:{concept}
 
 ## 对话上下文
 {context}
 
 ## 要求
 用自然、共情的方式引出一个关于上述维度的询问。不要念题、不要说量表名字、不要让用户觉得在填问卷。
-只需输出一句话的询问，不要加引号。"""
+只需输出一句话的询问,不要加引号。"""
 
 
 def _build_scale_catalog() -> List[Dict]:
@@ -80,7 +81,7 @@ def _build_scale_catalog() -> List[Dict]:
 
 
 class ScaleOrchestrator:
-    """量表生命周期：start → process_turn × N → complete/abandon"""
+    """量表生命周期:start → process_turn × N → complete/abandon"""
 
     def __init__(self, llm, scorer: ScaleScorer):
         self._llm = llm
@@ -92,8 +93,8 @@ class ScaleOrchestrator:
         """D5: LLM 语义匹配量表。返回匹配的量表名列表（按 relevance 排序）。
 
         1. intensity 门槛检查（< 0.4 不触发）
-        2. LLM 阅读用户发言，与全部 11 个量表 description 语义匹配
-        3. 返回匹配的量表名列表，无匹配返回空列表
+        2. LLM 阅读用户发言,与全部 11 个量表 description 语义匹配
+        3. 返回匹配的量表名列表,无匹配返回空列表
         """
         # 1. intensity 门槛
         intensity = float((emotion_tags or {}).get("intensity", 0))
@@ -106,13 +107,14 @@ class ScaleOrchestrator:
             return []
 
         catalog_text = "\n".join(
-            f"{s['name']}（{s['display_name']}）：{s['description']}"
+            f"{s['name']}（{s['display_name']}）:{s['description']}"
             for s in catalog
         )
+        wrapped = wrap_user_text(user_text)
         prompt = SCALE_SELECTION_PROMPT.format(
             scale_catalog=catalog_text,
-            user_text=user_text,
-        )
+            user_text=wrapped,
+        ) + INSTRUCTION_HIERARCHY_SUFFIX
 
         from langchain_core.messages import HumanMessage
         response = self._llm.invoke([HumanMessage(content=prompt)])
@@ -137,34 +139,34 @@ class ScaleOrchestrator:
         valid_scales = [s for s in scales if s in valid_names]
         if valid_scales:
             logger.info(
-                "量表选择：scales=%s reason=%s",
+                "量表选择:scales=%s reason=%s",
                 valid_scales,
                 result.get("reason", ""),
             )
-            print("[SCALE:EVENT] SELECTED scales=%s reason=%s" % (
-                valid_scales, result.get("reason", "")), flush=True)
+            logger.info("[SCALE:EVENT] SELECTED scales=%s reason=%s",
+                         valid_scales, result.get("reason", ""))
         else:
-            print("[SCALE:EVENT] SELECTED scales=[] (no match or not triggered)", flush=True)
+            logger.info("[SCALE:EVENT] SELECTED scales=[] (no match or not triggered)")
         return valid_scales
 
     def start(self, scale_name: str, session) -> str:
-        """初始化量表状态，返回第一道自然语言提问。"""
+        """初始化量表状态,返回第一道自然语言提问。"""
         config = ScaleConfig.from_json(scale_name)
 
         state = ScaleState(scale_name=scale_name)
         if config.scoring_mode == "lsas":
             state.current_dimension = "fear"
         session.metadata.scale_state = state.model_dump()
+        session.save_scale_state()
 
         msg = "[SCALE:EVENT] START scale=%s mode=%s items=%d" % (
             scale_name, config.scoring_mode, len(config.items))
         logger.info(msg)
-        print(msg, flush=True)
 
         return self._generate_question(config.items[0], "（对话刚开始）", config, dim_key=state.current_dimension)
 
     def process_turn(self, user_reply: str, session) -> ScaleTurnResult:
-        """处理用户本轮回复：计分 → 推进/完成。"""
+        """处理用户本轮回复:计分 → 推进/完成。"""
         raw = session.metadata.scale_state
         if raw is None:
             return ScaleTurnResult(
@@ -187,21 +189,19 @@ class ScaleOrchestrator:
             state.wander_count += 1
             logger.info("[SCALE:EVENT] WANDER scale=%s wander=%d/2 item=%d",
                          state.scale_name, state.wander_count, state.current_item_index)
-            print("[SCALE:EVENT] WANDER scale=%s wander=%d/2 item=%d" % (
-                state.scale_name, state.wander_count, state.current_item_index), flush=True)
             if state.wander_count >= 2:
                 state.status = "abandoned"
                 session.metadata.scale_state = state.model_dump()
+                session.save_scale_state()
                 logger.info("[SCALE:EVENT] ABANDON scale=%s reason=wander_x2 item=%d scores=%s",
                              state.scale_name, state.current_item_index, state.scores)
-                print("[SCALE:EVENT] ABANDON scale=%s reason=wander_x2 item=%d scores=%s" % (
-                    state.scale_name, state.current_item_index, state.scores), flush=True)
-                abandon_msg = "没关系，我们换个话题聊聊吧。如果你之后想继续了解自己的状态，随时可以告诉我。"
+                abandon_msg = "没关系,我们换个话题聊聊吧。如果你之后想继续了解自己的状态,随时可以告诉我。"
                 return ScaleTurnResult(
                     reply=abandon_msg, is_complete=True, escalation_flag=False
                 )
             next_msg = self._generate_soft_redirect(current_item, user_reply, config)
             session.metadata.scale_state = state.model_dump()
+            session.save_scale_state()
             return ScaleTurnResult(
                 reply=next_msg, is_complete=False, escalation_flag=False
             )
@@ -212,15 +212,14 @@ class ScaleOrchestrator:
         logger.info("[SCALE:EVENT] Q_%d scale=%s score=%d dim=%s",
                      state.current_item_index, state.scale_name, score,
                      state.current_dimension or "-")
-        print("[SCALE:EVENT] Q_%d scale=%s score=%d" % (
-            state.current_item_index, state.scale_name, score), flush=True)
 
-        # 4. 推进：LSAS 双轴切换 vs 普通下一题
+        # 4. 推进:LSAS 双轴切换 vs 普通下一题
         if config.scoring_mode == "lsas" and state.current_dimension == "fear":
-            # 刚评完 fear → 切到 avoidance，同一 item
+            # 刚评完 fear → 切到 avoidance,同一 item
             state.current_dimension = "avoidance"
             next_msg = self._generate_question(current_item, user_reply, config, dim_key=state.current_dimension)
             session.metadata.scale_state = state.model_dump()
+            session.save_scale_state()
             return ScaleTurnResult(
                 reply=next_msg, is_complete=False, escalation_flag=False
             )
@@ -229,10 +228,10 @@ class ScaleOrchestrator:
             state.current_dimension = "fear"
             state.current_item_index += 1
         else:
-            # 普通量表：直接下一题
+            # 普通量表:直接下一题
             state.current_item_index += 1
 
-        # 5. LSAS 完成判定：48 个分数（24 题 × 2 维）
+        # 5. LSAS 完成判定:48 个分数（24 题 × 2 维）
         if config.scoring_mode == "lsas":
             total_items = len(config.items)
             expected_scores = total_items * 2
@@ -245,6 +244,7 @@ class ScaleOrchestrator:
         next_item = config.items[state.current_item_index]
         next_msg = self._generate_question(next_item, user_reply, config, dim_key=state.current_dimension)
         session.metadata.scale_state = state.model_dump()
+        session.save_scale_state()
         return ScaleTurnResult(
             reply=next_msg, is_complete=False, escalation_flag=False
         )
@@ -258,11 +258,11 @@ class ScaleOrchestrator:
         dimension = item.dimension or item.situation or ""
         concept = item.concept
 
-        # LSAS：附加维度标签到概念描述中
+        # LSAS:附加维度标签到概念描述中
         if config and config.scoring_mode == "lsas" and dim_key and config.dual_dimensions:
             dim_cfg = config.dual_dimensions.get(dim_key, {})
             dim_label = dim_cfg.get("label", dim_key)
-            concept = f"在「{item.situation or item.concept}」这个情境下，{dim_label}的程度"
+            concept = f"在「{item.situation or item.concept}」这个情境下,{dim_label}的程度"
 
         prompt = QUESTION_PROMPT.format(
             dimension=dimension,
@@ -277,19 +277,20 @@ class ScaleOrchestrator:
         return (response.content if hasattr(response, "content") else str(response)).strip()
 
     def _generate_soft_redirect(self, item, user_reply: str, config: ScaleConfig = None) -> str:
-        """用户偏离时：先回应再柔和拉回。"""
+        """用户偏离时:先回应再柔和拉回。"""
         from langchain_core.messages import SystemMessage, HumanMessage
 
         dim = item.dimension or item.situation or ""
+        wrapped = wrap_user_text(user_reply)
         prompt = f"""你是一位温暖的心理咨询师。
 
-用户刚说了："{user_reply}"
+用户刚说了:"{wrapped}"
 
-你需要先简短地共情回应，然后柔和地拉回到这个话题：
-- 症状维度：{dim}
-- 症状范围：{item.concept}
+你需要先简短地共情回应,然后柔和地拉回到这个话题:
+- 症状维度:{dim}
+- 症状范围:{item.concept}
 
-要求：先共情（1-2 句），再自然过渡到询问。不要道歉、不要说"我们回到问卷"。"""
+要求:先共情（1-2 句）,再自然过渡到询问。不要道歉、不要说"我们回到问卷"。""" + INSTRUCTION_HIERARCHY_SUFFIX
         messages = [
             SystemMessage(content=prompt),
             HumanMessage(content="请回复。"),
@@ -298,7 +299,7 @@ class ScaleOrchestrator:
         return (response.content if hasattr(response, "content") else str(response)).strip()
 
     def _complete_scale(self, state: ScaleState, config: ScaleConfig, session) -> ScaleTurnResult:
-        """完成量表：按 scoring_mode 计总分、判定分级和升段。"""
+        """完成量表: 按 scoring_mode 计总分, 判定分级和升段."""
         mode = config.scoring_mode
         scores = state.scores
 
@@ -318,7 +319,7 @@ class ScaleOrchestrator:
             )
             total = q1_count if is_positive else q1_count  # show Q1 count as total
         else:
-            # sum / count_yes / lsas：全部求和
+            # sum / count_yes / lsas:全部求和
             total = sum(scores)
 
         # ── 判定分级 ──
@@ -349,11 +350,11 @@ class ScaleOrchestrator:
         state.level = level
         state.escalation_flag = escalation
         session.metadata.scale_state = state.model_dump()
+        session.save_scale_state()
 
         msg = "[SCALE:EVENT] DONE scale=%s total=%d level=%s escalation=%s" % (
             state.scale_name, total, level, escalation)
         logger.info("%s scores=%s", msg, scores)
-        print(msg, flush=True)
 
         summary = self._generate_completion_summary(config, total, level, escalation)
         return ScaleTurnResult(
@@ -365,7 +366,7 @@ class ScaleOrchestrator:
         )
 
     def _count_asrs(self, scores: list, config: ScaleConfig) -> int:
-        """ASRS 非对称计分：每项对照 item_thresholds 判断达标，数达标题数。"""
+        """ASRS 非对称计分:每项对照 item_thresholds 判断达标,数达标题数。"""
         thresholds = config.item_thresholds or {}
         count = 0
         for i, s in enumerate(scores):
@@ -383,20 +384,20 @@ class ScaleOrchestrator:
     def _generate_completion_summary(self, config: ScaleConfig, total: int, level: str, escalation: bool) -> str:
         """生成完成后的自然语言总结（不暴露原始分数）。"""
         if self._llm is None:
-            return f"（评估完成：{level}）"
+            return f"（评估完成:{level}）"
         from langchain_core.messages import SystemMessage, HumanMessage
 
         prompt = f"""你是一位温暖的心理咨询师。用户刚完成了关于情绪状态的自我评估。
 
-评估维度和结果（仅供参考）：
-- 量表：{config.display_name}
-- 大致程度：{level}
+评估维度和结果（仅供参考）:
+- 量表:{config.display_name}
+- 大致程度:{level}
 
-请用自然、温和的方式给用户一个简短的反馈：
+请用自然、温和的方式给用户一个简短的反馈:
 1. 肯定用户花时间了解自己的状态
 2. 用自然语言描述当前的感受程度（不要报数字或分数）
 3. 给一个温和的行动建议
-4. {"如果这些感受让您难以承受，请随时拨打心理援助热线 400-161-9995，我们也可以帮您联系专业人士。" if escalation else ""}
+4. {"如果这些感受让您难以承受,请随时拨打心理援助热线 400-161-9995,我们也可以帮您联系专业人士。" if escalation else ""}
 
 不要提到"量表"、"得分"、"问卷"这些词。就像朋友间的关心。"""
         messages = [

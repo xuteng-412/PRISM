@@ -18,7 +18,7 @@
 |------|------|-------------------------|
 | 客户端入口 | Web 或硬件客户端；音视频与文本上行 | `api/routes/multimodal.py`、`static/`、`run_server.py` |
 | 安全过滤器 | 敏感词库、正则、分级（如 L1 紧急 / L2 记录） | **`modules/safety/`**（Mock/Stub，`MOCK_SAFETY`）；规划将词库与正则迁入并实现 |
-| 情感分析 + 上下文增强 | 多模态情感、融合标签、可选 Emotion-LLaMA 管线 | `multimodal/`（ASR、表情、音频情感、`emotion_fusion.py`、`pipeline_emotion_llama.py`） |
+| 情感分析 + 上下文增强 | 多模态情感、融合标签 | `multimodal/`（ASR、表情、音频情感、`emotion_fusion.py`） |
 | 路由决策中心 | `route(emotion, intensity, risk)` → `comfort` / `knowledge` / `crisis` | **`modules/router/`**（`MOCK_ROUTER`）；与 `TherapyChain` 对齐或拆分 |
 | 情绪安抚链 | LLM + CoT：共情 → 分析 → 建议 | `core/chain/therapy_chain.py`、`config/prompts.py` |
 | 知识检索链 | RAG：embedding + top-k + LLM | **规划**：`core/rag/`（retriever、chunk、Milvus/Chroma 适配） |
@@ -97,7 +97,7 @@ mental-intervene/
 ├── multimodal/
 │   ├── asr.py / audio_emotion.py / emotion.py / tts.py
 │   ├── emotion_fusion.py
-│   └── pipeline_emotion_llama.py
+
 ├── config/
 │   ├── settings.py
 │   └── prompts.py

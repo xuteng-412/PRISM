@@ -7,13 +7,17 @@ Safety → Emotion → Router → Intervention，含安全阻断短路。
 
 from __future__ import annotations
 
+import logging
 from typing import Optional, TypedDict, Annotated
 
 from langgraph.graph import StateGraph, END
 
 from config.settings import Settings, settings as default_settings
 from modules.factory import PipelineServices
+
+logger = logging.getLogger(__name__)
 from modules.runtime import get_pipeline_services
+from modules.safety.flag_recorder import SafetyFlagRecorder
 from schemas.contracts import (
     EmotionAnalyzeRequest,
     EmotionTags,
@@ -40,6 +44,7 @@ class PipelineState(TypedDict):
     # input
     contract_version: str
     text: str
+    user_id: Optional[str]
     audio_path: Optional[str]
     pre_extracted_audio_emotion: Optional[dict]
     pre_extracted_visual_emotion: Optional[dict]
@@ -71,13 +76,34 @@ def _make_pipeline_graph(svc: PipelineServices) -> StateGraph:
         safety = svc.safety.check(safety_req)
         safety_dict = safety.model_dump()
 
-        print("[PIPELINE:TRACE] SAFETY level=%d blocked=%s terms=%s" % (
-            safety_dict.get("level", 0),
-            safety_dict.get("blocked", False),
-            safety_dict.get("matched_terms", []),
-        ), flush=True)
+        # 安全标记累积升级规则（仅当 user_id 存在时生效）
+        user_id = state.get("user_id")
+        session_id = state.get("session_id", "")
+        if user_id and safety_dict.get("level", 0) >= 1:
+            recorder = SafetyFlagRecorder()
+            acc_result = recorder.evaluate(
+                user_id=user_id,
+                session_id=session_id or "",
+                level=safety_dict["level"],
+                blocked=safety_dict.get("blocked", False),
+                matched_terms=safety_dict.get("matched_terms", []),
+            )
+            if acc_result.get("escalated"):
+                safety_dict["level"] = acc_result["final_level"]
+                safety_dict["blocked"] = acc_result["final_blocked"]
+                safety_dict["meta"] = dict(
+                    safety_dict.get("meta", {}),
+                    flag_escalated=True,
+                    recent_warnings=acc_result.get("recent_warnings", 0),
+                    threshold=acc_result.get("threshold", 3),
+                )
 
-        shortcut = bool(safety.blocked or safety.level >= EMERGENCY_SAFETY_LEVEL)
+        logger.info("[PIPELINE:TRACE] SAFETY level=%d blocked=%s terms=%s",
+                     safety_dict.get("level", 0),
+                     safety_dict.get("blocked", False),
+                     safety_dict.get("matched_terms", []))
+
+        shortcut = bool(safety_dict.get("blocked") or safety_dict.get("level", 0) >= EMERGENCY_SAFETY_LEVEL)
         return {"safety": safety_dict, "stopped_after_safety": shortcut}
 
     # ── node: emotion (normal path) ──
@@ -94,11 +120,11 @@ def _make_pipeline_graph(svc: PipelineServices) -> StateGraph:
         emotion_tags = svc.emotion.analyze(emotion_req)
         emotion_dict = emotion_tags.model_dump()
 
-        print("[PIPELINE:TRACE] EMOTION primary=%s intensity=%.2f risk=%.2f" % (
+        logger.info("[PIPELINE:TRACE] EMOTION primary=%s intensity=%.2f risk=%.2f",
             emotion_dict.get("primary_emotion", "?"),
             float(emotion_dict.get("intensity", 0)),
             float(emotion_dict.get("risk", 0)),
-        ), flush=True)
+        )
 
         return {"emotion": emotion_dict}
 
@@ -112,11 +138,11 @@ def _make_pipeline_graph(svc: PipelineServices) -> StateGraph:
         route_decision = svc.router.route(route_req)
         route_dict = route_decision.model_dump()
 
-        print("[PIPELINE:TRACE] ROUTE → %s confidence=%.2f reason=%s" % (
+        logger.info("[PIPELINE:TRACE] ROUTE → %s confidence=%.2f reason=%s",
             route_dict.get("route", "?"),
             float(route_dict.get("confidence", 0)),
             route_dict.get("reason", ""),
-        ), flush=True)
+        )
 
         return {"route": route_dict}
 
@@ -150,10 +176,10 @@ def _make_pipeline_graph(svc: PipelineServices) -> StateGraph:
         intervention = svc.intervention.intervene(intervention_req)
         intervention_dict = intervention.model_dump()
 
-        print("[PIPELINE:TRACE] INTERVENTION route=%s reply_len=%d" % (
+        logger.info("[PIPELINE:TRACE] INTERVENTION route=%s reply_len=%d",
             state["route"].get("route", "?"),
             len(intervention.reply),
-        ), flush=True)
+        )
 
         return {"intervention": intervention_dict}
 
@@ -199,6 +225,7 @@ def run_pipeline(
     initial_state: PipelineState = {
         "contract_version": inp.contract_version,
         "text": inp.text,
+        "user_id": inp.user_id,
         "audio_path": inp.audio_path,
         "pre_extracted_audio_emotion": inp.pre_extracted_audio_emotion,
         "pre_extracted_visual_emotion": None,
@@ -241,6 +268,7 @@ def run_video_pipeline(
     audio_path: Optional[str] = None,
     safety_text: str = "",
     session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
     services: Optional[PipelineServices] = None,
     settings: Optional[Settings] = None,
 ) -> PipelineOutput:
@@ -260,6 +288,7 @@ def run_video_pipeline(
     initial_state: PipelineState = {
         "contract_version": "1.2",
         "text": safety_input,
+        "user_id": user_id,
         "audio_path": audio_path or video_path,
         "pre_extracted_audio_emotion": pre_result.audio_emotion,
         "pre_extracted_visual_emotion": pre_result.visual_emotion,

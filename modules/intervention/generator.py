@@ -7,6 +7,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda
 
+from modules.prompt_guard import wrap_user_text, INSTRUCTION_HIERARCHY_SUFFIX
 from schemas.contracts import InterventionRequest, InterventionResult
 
 
@@ -88,7 +89,15 @@ class InterventionReplyGenerator:
     # ── LCEL helper ─────────────────────────────────────────
 
     def _invoke_chain(self, system_text: str, user_text: str) -> str:
-        """构建 LCEL 链：ChatPromptTemplate → LLM → StrOutputParser，返回纯文本回复。"""
+        """构建 LCEL 链：ChatPromptTemplate → LLM → StrOutputParser，返回纯文本回复。
+
+        在调用前应用 prompt 注入防御：
+        - system prompt 尾部追加指令层级声明
+        - user_text 用 <user_message> 边界标签包裹
+        """
+        system_text = system_text + INSTRUCTION_HIERARCHY_SUFFIX
+        wrapped = wrap_user_text(user_text)
+
         chain = (
             ChatPromptTemplate.from_messages([
                 ("system", system_text),
@@ -97,7 +106,7 @@ class InterventionReplyGenerator:
             | RunnableLambda(lambda msgs: self._llm.invoke(msgs))
             | StrOutputParser()
         )
-        return chain.invoke({"user_text": user_text})
+        return chain.invoke({"user_text": wrapped})
 
     # ── session helpers (unchanged) ─────────────────────────
 

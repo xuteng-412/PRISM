@@ -16,7 +16,7 @@ from multimodal.emotion_fusion import EmotionSignal, FusedEmotionResult, build_s
 
 from modules.emotion.base import TextEmotionEngine, TextEmotionResult
 from modules.emotion.keyword_engine import (
-    _EMOTION_RISK_BASE,
+    _EMOTION_RISK_BASE as _DEFAULT_EMOTION_RISK_BASE,
     _INTENSITY_KEYWORDS,
     KeywordEmotionEngine,
 )
@@ -33,9 +33,15 @@ class EmotionService:
     默认使用 KeywordEmotionEngine（零依赖）。
     """
 
-    def __init__(self, text_engine: Optional[TextEmotionEngine] = None) -> None:
+    def __init__(self, text_engine: Optional[TextEmotionEngine] = None,
+                 risk_config: Optional[dict] = None) -> None:
         self._text_engine: TextEmotionEngine = text_engine or KeywordEmotionEngine()
         self._last_text_result: Optional[TextEmotionResult] = None
+        # risk formula config, defaults to hardcoded values if not provided
+        cfg = risk_config or {}
+        self._risk_emotion_base: dict = cfg.get("emotion_base", _DEFAULT_EMOTION_RISK_BASE)
+        self._risk_intensity_weight: float = float(cfg.get("intensity_weight", 0.25))
+        self._risk_safety_weight: float = float(cfg.get("safety_weight", 0.20))
 
     def analyze(self, req: EmotionAnalyzeRequest) -> EmotionTags:
         text_result = self._text_engine.predict(req.text)
@@ -208,9 +214,8 @@ class EmotionService:
         return round(min(intensity, 1.0), 2)
 
     def _compute_risk(self, primary_emotion: str, intensity: float, safety: dict) -> float:
-        base = _EMOTION_RISK_BASE.get(primary_emotion, 0.0)
-        # 强度越高风险越大：intensity=0.0 不加分，intensity=1.0 加 0.25
-        intensity_boost = intensity * 0.25
+        base = self._risk_emotion_base.get(primary_emotion, 0.0)
+        intensity_boost = intensity * self._risk_intensity_weight
         safety_level = int(safety.get("level", 0))
-        safety_bonus = 0.2 * safety_level
+        safety_bonus = self._risk_safety_weight * safety_level
         return round(min(base + intensity_boost + safety_bonus, 1.0), 2)

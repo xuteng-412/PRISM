@@ -12,11 +12,14 @@
 """
 
 from datetime import datetime
+import logging
 from sqlalchemy import create_engine, Column, String, Text, Integer, Float, DateTime, ForeignKey, Boolean
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 
 from config.settings import settings
+
+logger = logging.getLogger(__name__)
 
 
 # SQLAlchemy基类
@@ -66,30 +69,32 @@ class SessionModel(Base):
 class MessageModel(Base):
     """
     消息表模型
-    
+
     存储对话中的每一条消息。
-    
+
     字段说明：
         id: 自增主键
         session_id: 关联的会话ID（外键）
+        user_id: 归属用户ID（v2 新增，用于所有权校验）
         role: 消息角色（user/assistant/system）
-        content: 消息内容
+        content: 消息内容（AES 加密存储）
         created_at: 创建时间
     """
     __tablename__ = "messages"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    
+
     # 外键关联到sessions表
     session_id = Column(String(64), ForeignKey("sessions.session_id", ondelete="CASCADE"), nullable=False, index=True, comment="会话ID")
-    
+    user_id = Column(String(64), nullable=True, default=None, comment="归属用户ID")
+
     # 消息内容
     role = Column(String(16), nullable=False, comment="角色: user/assistant/system")
-    content = Column(Text, nullable=False, comment="消息内容")
-    
+    content = Column(Text, nullable=False, comment="消息内容（AES 加密）")
+
     # 时间字段
     created_at = Column(DateTime, default=datetime.now, comment="创建时间")
-    
+
     # 反向关联
     session = relationship("SessionModel", back_populates="messages")
     
@@ -100,31 +105,33 @@ class MessageModel(Base):
 class EmotionRecordModel(Base):
     """
     情绪记录表模型
-    
+
     存储每次情绪分析的结果。
-    
+
     字段说明：
         id: 自增主键
         session_id: 关联的会话ID（外键）
+        user_id: 归属用户ID（v2 新增）
         primary_emotion: 主要情绪类型
         intensity: 情绪强度（1-10）
         triggers: 触发因素（JSON格式）
-        context: 情境上下文
+        context: 情境上下文（AES 加密存储）
         created_at: 创建时间
     """
     __tablename__ = "emotion_records"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    
+
     # 外键关联到sessions表
     session_id = Column(String(64), ForeignKey("sessions.session_id", ondelete="CASCADE"), nullable=False, index=True, comment="会话ID")
-    
+    user_id = Column(String(64), nullable=True, default=None, comment="归属用户ID")
+
     # 情绪数据
     primary_emotion = Column(String(32), nullable=False, comment="主要情绪")
     intensity = Column(Integer, nullable=False, comment="情绪强度1-10")
     triggers = Column(Text, nullable=True, comment="触发因素JSON")
-    context = Column(Text, nullable=True, comment="情境上下文")
-    
+    context = Column(Text, nullable=True, comment="情境上下文（AES加密）")
+
     # 时间字段
     created_at = Column(DateTime, default=datetime.now, comment="创建时间")
     
@@ -189,7 +196,7 @@ class DatabaseManager:
         如果表不存在则创建，存在则忽略。
         """
         Base.metadata.create_all(self.engine)
-        print("数据库表创建完成")
+        logger.info("数据库表创建完成")
     
     def drop_tables(self):
         """
@@ -198,7 +205,7 @@ class DatabaseManager:
         警告：这会删除所有数据！仅用于开发测试。
         """
         Base.metadata.drop_all(self.engine)
-        print("数据库表已删除")
+        logger.info("数据库表已删除")
     
     def get_session(self):
         """

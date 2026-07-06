@@ -14,6 +14,9 @@ if _ROOT not in sys.path:
 import pytest
 from fastapi.testclient import TestClient
 
+# 测试套件使用高限额，避免干扰非限流测试；速率限制专项测试会自行降限
+os.environ.setdefault("RATE_LIMIT_DEFAULT", "1000/minute")
+
 from api.main import app
 
 
@@ -29,6 +32,26 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     if config.getoption("--print-io", default=False):
         os.environ["PYTEST_PRINT_IO"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter_storage():
+    """每个测试前重置速率限制存储，避免跨测试泄漏。"""
+    from modules.rate_limit import limiter
+    from limits.storage import MemoryStorage
+    from limits.strategies import FixedWindowRateLimiter
+
+    saved_storage = limiter._storage
+    saved_limiter = limiter._limiter
+
+    fresh = MemoryStorage()
+    limiter._storage = fresh
+    limiter._limiter = FixedWindowRateLimiter(fresh)
+
+    yield
+
+    limiter._storage = saved_storage
+    limiter._limiter = saved_limiter
 
 
 @pytest.fixture

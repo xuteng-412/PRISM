@@ -64,11 +64,12 @@ class VideoSafetyFilter:
         self,
         device: str = "cuda",
         frame_fps: float = 1.0,
-        confidence_threshold: float = 0.5,
+        confidence_threshold: float = 0.75,
         save_evidence: bool = True,
         evidence_dir: str = "evidence",
         filter_config_path: str = None,
         local_model_path: str = None,
+        nsfw_model_path: str = None,
     ):
         """
         初始化视频安全过滤器
@@ -81,6 +82,7 @@ class VideoSafetyFilter:
             evidence_dir: 证据存储目录
             filter_config_path: 敏感词库配置路径
             local_model_path: 本地 CLIP 模型路径（默认 None 使用在线）
+            nsfw_model_path: SigLIP2 NSFW 专用模型路径（默认 None 不启用）
         """
         self.save_evidence = save_evidence
         self.device = device
@@ -88,6 +90,7 @@ class VideoSafetyFilter:
         self.frame_fps = frame_fps
         self.filter_config_path = filter_config_path
         self.local_model_path = local_model_path
+        self.nsfw_model_path = nsfw_model_path
 
         # 将相对路径转为基于项目根的绝对路径，避免 CWD 不同导致路径错乱
         if evidence_dir and not os.path.isabs(evidence_dir):
@@ -114,6 +117,8 @@ class VideoSafetyFilter:
             )
             if local_model_path:
                 detector_kwargs["local_model_path"] = local_model_path
+            if nsfw_model_path:
+                detector_kwargs["nsfw_model_path"] = nsfw_model_path
             self.frame_detector = FrameDetector(**detector_kwargs)
             self.frame_extractor = VideoFrameExtractor(fps=frame_fps)
         else:

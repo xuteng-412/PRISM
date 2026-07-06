@@ -18,8 +18,10 @@ from contextlib import contextmanager
 
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, BaseMessage
 
-from schemas.database import db_manager, SessionModel, MessageModel, EmotionRecordModel
+from schemas.database import db_manager
+from schemas.database_v2 import SessionV2, MessageV2, EmotionRecordV2, ScaleScreening
 from config.settings import settings
+from modules.encryption import encrypt_field, safe_decrypt_field
 
 
 class DatabaseStorage:
@@ -71,8 +73,8 @@ class DatabaseStorage:
         """
         with cls._get_db() as db:
             # 查找现有会话
-            existing = db.query(SessionModel).filter(
-                SessionModel.session_id == session_id
+            existing = db.query(SessionV2).filter(
+                SessionV2.session_id == session_id
             ).first()
             
             if existing:
@@ -81,17 +83,20 @@ class DatabaseStorage:
                 existing.last_active = datetime.now()
                 if metadata.get("key_topics"):
                     existing.key_topics = json.dumps(metadata["key_topics"], ensure_ascii=False)
+                if metadata.get("scale_state"):
+                    existing.scale_state = json.dumps(metadata["scale_state"], ensure_ascii=False)
                 if metadata.get("scale_history"):
                     existing.scale_history = json.dumps(metadata["scale_history"], ensure_ascii=False)
                 if metadata.get("user_id"):
                     existing.user_id = metadata["user_id"]
             else:
                 # 创建新会话
-                new_session = SessionModel(
+                new_session = SessionV2(
                     session_id=session_id,
                     user_id=metadata.get("user_id"),
                     message_count=metadata.get("message_count", 0),
                     key_topics=json.dumps(metadata.get("key_topics", []), ensure_ascii=False),
+                    scale_state=json.dumps(metadata.get("scale_state"), ensure_ascii=False) if metadata.get("scale_state") else None,
                     scale_history=json.dumps(metadata.get("scale_history", []), ensure_ascii=False),
                     created_at=datetime.now(),
                     last_active=datetime.now()
@@ -112,8 +117,8 @@ class DatabaseStorage:
             Dict: 会话数据字典，如果不存在返回None
         """
         with cls._get_db() as db:
-            session = db.query(SessionModel).filter(
-                SessionModel.session_id == session_id
+            session = db.query(SessionV2).filter(
+                SessionV2.session_id == session_id
             ).first()
             
             if not session:
@@ -124,6 +129,7 @@ class DatabaseStorage:
                 "user_id": session.user_id,
                 "message_count": session.message_count,
                 "key_topics": json.loads(session.key_topics) if session.key_topics else [],
+                "scale_state": json.loads(session.scale_state) if session.scale_state else None,
                 "scale_history": json.loads(session.scale_history) if session.scale_history else [],
                 "created_at": session.created_at,
                 "last_active": session.last_active
@@ -143,8 +149,8 @@ class DatabaseStorage:
             bool: 删除是否成功
         """
         with cls._get_db() as db:
-            session = db.query(SessionModel).filter(
-                SessionModel.session_id == session_id
+            session = db.query(SessionV2).filter(
+                SessionV2.session_id == session_id
             ).first()
             
             if session:
@@ -167,18 +173,18 @@ class DatabaseStorage:
         """
         with cls._get_db() as db:
             # 检查会话是否存在
-            session = db.query(SessionModel).filter(
-                SessionModel.session_id == session_id
+            session = db.query(SessionV2).filter(
+                SessionV2.session_id == session_id
             ).first()
             
             if not session:
                 return False
             
-            # 创建消息记录
-            message = MessageModel(
+            # 创建消息记录（content 加密存储）
+            message = MessageV2(
                 session_id=session_id,
                 role=role,
-                content=content,
+                content=encrypt_field(content),
                 created_at=datetime.now()
             )
             db.add(message)
@@ -202,24 +208,25 @@ class DatabaseStorage:
             List[BaseMessage]: LangChain消息对象列表
         """
         with cls._get_db() as db:
-            query = db.query(MessageModel).filter(
-                MessageModel.session_id == session_id
-            ).order_by(MessageModel.created_at.asc())
+            query = db.query(MessageV2).filter(
+                MessageV2.session_id == session_id
+            ).order_by(MessageV2.created_at.asc())
             
             if limit:
                 query = query.limit(limit)
             
             messages = query.all()
             
-            # 转换为LangChain消息对象
+            # 转换为LangChain消息对象（content 解密）
             result = []
             for msg in messages:
+                content = safe_decrypt_field(msg.content)
                 if msg.role == "user":
-                    result.append(HumanMessage(content=msg.content))
+                    result.append(HumanMessage(content=content))
                 elif msg.role == "assistant":
-                    result.append(AIMessage(content=msg.content))
+                    result.append(AIMessage(content=content))
                 elif msg.role == "system":
-                    result.append(SystemMessage(content=msg.content))
+                    result.append(SystemMessage(content=content))
             
             return result
     
@@ -228,39 +235,45 @@ class DatabaseStorage:
         cls,
         session_id: str,
         primary_emotion: str,
-        intensity: int,
+        intensity: float,
         triggers: List[str] = None,
-        context: str = None
+        context: str = None,
+        user_id: str = "",
+        risk: float = 0.0,
     ) -> bool:
         """
-        添加情绪记录到数据库
-        
+        添加情绪记录到数据库（v2：intensity 为 float 0~1，user_id NOT NULL）。
+
         Args:
             session_id: 会话ID
             primary_emotion: 主要情绪
-            intensity: 情绪强度（1-10）
+            intensity: 情绪强度（0~1）
             triggers: 触发因素列表
             context: 情境上下文
-            
+            user_id: 用户ID
+            risk: 风险评分
+
         Returns:
             bool: 添加是否成功
         """
         with cls._get_db() as db:
             # 检查会话是否存在
-            session = db.query(SessionModel).filter(
-                SessionModel.session_id == session_id
+            session = db.query(SessionV2).filter(
+                SessionV2.session_id == session_id
             ).first()
-            
+
             if not session:
                 return False
-            
-            # 创建情绪记录
-            record = EmotionRecordModel(
+
+            # 创建情绪记录（context 加密存储）
+            record = EmotionRecordV2(
                 session_id=session_id,
+                user_id=user_id,
                 primary_emotion=primary_emotion,
                 intensity=intensity,
+                risk=risk,
                 triggers=json.dumps(triggers or [], ensure_ascii=False),
-                context=context,
+                context=encrypt_field(context),
                 created_at=datetime.now()
             )
             db.add(record)
@@ -280,9 +293,9 @@ class DatabaseStorage:
             List[Dict]: 情绪记录字典列表
         """
         with cls._get_db() as db:
-            query = db.query(EmotionRecordModel).filter(
-                EmotionRecordModel.session_id == session_id
-            ).order_by(EmotionRecordModel.created_at.asc())
+            query = db.query(EmotionRecordV2).filter(
+                EmotionRecordV2.session_id == session_id
+            ).order_by(EmotionRecordV2.created_at.asc())
             
             if limit:
                 query = query.limit(limit)
@@ -294,12 +307,45 @@ class DatabaseStorage:
                     "primary_emotion": r.primary_emotion,
                     "intensity": r.intensity,
                     "triggers": json.loads(r.triggers) if r.triggers else [],
-                    "context": r.context,
+                    "context": safe_decrypt_field(r.context),
                     "timestamp": r.created_at
                 }
                 for r in records
             ]
     
+    @classmethod
+    def save_scale_screening(
+        cls,
+        session_id: str,
+        scale_type: str,
+        state: str,
+        scores: list = None,
+        total_score: float = None,
+        responses: str = None,
+        interpretation: str = None,
+        user_id: str = "",
+    ) -> bool:
+        """写入 scale_screenings 表。
+
+        state: in_progress | completed | abandoned
+        """
+        from datetime import datetime
+        with cls._get_db() as db:
+            screening = ScaleScreening(
+                session_id=session_id,
+                user_id=user_id,
+                scale_type=scale_type,
+                state=state,
+                scores=json.dumps(scores) if scores else None,
+                total_score=total_score,
+                responses=responses,
+                interpretation=interpretation,
+                created_at=datetime.now(),
+                completed_at=datetime.now() if state in ("completed", "abandoned") else None,
+            )
+            db.add(screening)
+            return True
+
     @classmethod
     def list_sessions(cls, limit: int = 100) -> List[str]:
         """
@@ -312,12 +358,27 @@ class DatabaseStorage:
             List[str]: 会话ID列表
         """
         with cls._get_db() as db:
-            sessions = db.query(SessionModel.session_id).order_by(
-                SessionModel.last_active.desc()
+            sessions = db.query(SessionV2.session_id).order_by(
+                SessionV2.last_active.desc()
             ).limit(limit).all()
             
             return [s.session_id for s in sessions]
     
+    @classmethod
+    def list_sessions_by_user(cls, user_id: str, limit: int = 100) -> List[str]:
+        """
+        列出指定用户的所有会话ID
+        """
+        if not user_id:
+            return cls.list_sessions(limit)
+        with cls._get_db() as db:
+            sessions = db.query(SessionV2.session_id).filter(
+                SessionV2.user_id == user_id
+            ).order_by(
+                SessionV2.last_active.desc()
+            ).limit(limit).all()
+            return [s.session_id for s in sessions]
+
     @classmethod
     def session_exists(cls, session_id: str) -> bool:
         """
@@ -330,7 +391,7 @@ class DatabaseStorage:
             bool: 是否存在
         """
         with cls._get_db() as db:
-            count = db.query(SessionModel).filter(
-                SessionModel.session_id == session_id
+            count = db.query(SessionV2).filter(
+                SessionV2.session_id == session_id
             ).count()
             return count > 0

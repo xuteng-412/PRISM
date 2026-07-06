@@ -183,7 +183,8 @@ class TavilySearchProvider:
     """Tavily Search API 封装（REST，无三方 SDK 依赖）"""
 
     def __init__(self, api_key: Optional[str] = None):
-        self._api_key = api_key or os.environ.get("TAVILY_API_KEY", "")
+        from config.settings import settings
+        self._api_key = api_key or settings.TAVILY_API_KEY
         if not self._api_key or self._api_key.startswith("tvly-xxx"):
             logger.warning("TAVILY_API_KEY 未配置或使用占位符，搜索 fallback 将不可用")
 

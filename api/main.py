@@ -25,63 +25,56 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from slowapi.middleware import SlowAPIMiddleware
+from slowapi.errors import RateLimitExceeded
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 import sys
 import os
+import uuid
 
 # 将项目根目录添加到Python路径
 # 这样可以确保所有模块都能正确导入
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from api.routes import chat, multimodal, parallel_modules, pipeline
+from api.routes import auth, chat, multimodal, parallel_modules, pipeline, user
 from config.settings import settings
+from modules.rate_limit import limiter
 
 
 # ==================== 日志配置 ====================
-# DEBUG=true 时使用 DEBUG 级别，便于在终端查看完整运行与请求轨迹
-_LOG_LEVEL = logging.DEBUG if settings.DEBUG else logging.INFO
-logging.basicConfig(
-    level=_LOG_LEVEL,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[logging.StreamHandler()],
-    force=True,
+# Gap #20：结构化日志 — 统一 request_id/user_id/session_id 上下文
+from config.logging_config import (
+    configure_structured_logging,
+    set_request_context,
+    get_logger,
+    _request_id_ctx,
 )
-logger = logging.getLogger(__name__)
+configure_structured_logging(debug=settings.DEBUG)
+logger = get_logger(__name__)
 if settings.DEBUG:
     for _log_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         logging.getLogger(_log_name).setLevel(logging.DEBUG)
 
-# 直接压制噪音日志（此处可能在 uvicorn 配置日志之前执行并被覆盖，
-# 因此在 lifespan 启动事件中也会再次执行以确保生效）
-def _suppress_noisy_loggers():
-    """将第三方库的琐碎日志静音"""
-    for name in (
-        "sqlalchemy.engine",
-        "sqlalchemy.engine.Engine",
-        "sqlalchemy.pool",
-        "sqlalchemy.pool.impl",
-        "watchfiles",
-        "watchfiles.main",
-        "jieba",
-        "chromadb",
-        "chromadb.config",
-        "httpcore",
-        "httpcore.connection",
-        "httpcore.http11",
-        "httpx",
-        "openai._base_client",
-        "urllib3",
-        "urllib3.connectionpool",
-    ):
-        logging.getLogger(name).setLevel(logging.WARNING)
-
-# 模块加载时立即执行一次
-_suppress_noisy_loggers()
-
 # ==================== 应用生命周期管理 ====================
 # 使用lifespan上下文管理器处理启动和关闭事件
 # 这是FastAPI推荐的方式，比on_event装饰器更现代
+
+async def _periodic_account_cleanup():
+    """后台定时任务：每 6 小时检查并物理删除超过 30 天后悔期的已注销账号。"""
+    while True:
+        try:
+            await asyncio.sleep(6 * 3600)  # 6 小时
+            from modules.user_service import UserService
+            purged = UserService.purge_expired_accounts()
+            if purged > 0:
+                logger.info(f"账号清理：已物理删除 {purged} 个过期账号")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("账号清理任务异常")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -97,23 +90,22 @@ async def lifespan(app: FastAPI):
     3. 应用关闭时：执行yield之后的代码
     """
     # ===== 启动时执行 =====
-    # uvicorn 完全初始化后再次确保噪音日志已静音
-    _suppress_noisy_loggers()
-
     logger.info("心理咨询AI服务启动中...")
     logger.info(f"模型配置: {settings.MODEL_NAME}")
     logger.info(f"API基础URL: {settings.OPENAI_API_BASE}")
-    
-    # 这里可以添加其他初始化逻辑
-    # 例如：数据库连接、Redis连接等
-    
+
+    # 启动后台定时任务：每 6 小时清理超过 30 天后悔期的已注销账号
+    cleanup_task = asyncio.create_task(_periodic_account_cleanup())
+
     yield  # 应用运行中，处理请求
-    
+
     # ===== 关闭时执行 =====
     logger.info("心理咨询AI服务关闭中...")
-    
-    # 这里可以添加清理逻辑
-    # 例如：关闭数据库连接、保存状态等
+    cleanup_task.cancel()
+    try:
+        await cleanup_task
+    except asyncio.CancelledError:
+        pass
 
 
 # ==================== 创建FastAPI应用实例 ====================
@@ -152,20 +144,30 @@ app = FastAPI(
 )
 
 
+class _RequestIdMiddleware(BaseHTTPMiddleware):
+    """注入 request_id 到日志上下文 + 响应头。"""
+
+    async def dispatch(self, request: Request, call_next):
+        # 生成或复用 request_id
+        request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+        set_request_context(request_id=request_id)
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+
 class _DebugRequestLoggingMiddleware(BaseHTTPMiddleware):
-    """DEBUG 模式下记录每个请求的方法、路径与响应状态（输出到同一控制台日志）。"""
+    """DEBUG 模式下记录每个请求的方法、路径与响应状态。"""
 
     async def dispatch(self, request: Request, call_next):
         if not settings.DEBUG:
             return await call_next(request)
-        logger.debug("→ %s %s", request.method, request.url.path)
+        req_id = _request_id_ctx.get("-")
+        logger.debug("→ %s %s", request.method, request.url.path,
+                      extra={"request_id": req_id})
         response = await call_next(request)
-        logger.debug(
-            "← %s %s status=%s",
-            request.method,
-            request.url.path,
-            response.status_code,
-        )
+        logger.debug("← %s %s status=%s", request.method, request.url.path,
+                      response.status_code, extra={"request_id": req_id})
         return response
 
 
@@ -190,6 +192,13 @@ app.add_middleware(
     allow_headers=["*"],  # 允许所有请求头
 )
 
+# Request ID 注入（必须在速率限制之前，确保限制日志也有 request_id）
+app.add_middleware(_RequestIdMiddleware)
+
+# Rate limiting: per-user 60 req/min (default), crisis 接口不限
+app.state.limiter = limiter
+app.add_middleware(SlowAPIMiddleware)
+
 if settings.DEBUG:
     app.add_middleware(_DebugRequestLoggingMiddleware)
 
@@ -201,7 +210,9 @@ if settings.DEBUG:
 app.include_router(chat.router)
 app.include_router(multimodal.router)
 app.include_router(pipeline.router)
+app.include_router(auth.router)
 app.include_router(parallel_modules.router)
+app.include_router(user.router)
 
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
@@ -242,6 +253,19 @@ async def chat_page():
 
 
 # ==================== 异常处理 ====================
+# 速率限制专用处理器 — 必须注册在全局 Exception handler 之前，否则被吞掉
+@app.exception_handler(RateLimitExceeded)
+def _rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={
+            "error": "请求过于频繁",
+            "message": "请稍后重试",
+            "retry_after_seconds": exc.retry_after if hasattr(exc, "retry_after") else 60,
+        },
+    )
+
+
 # 全局异常处理器
 # 当发生未捕获的异常时，返回友好的错误信息
 

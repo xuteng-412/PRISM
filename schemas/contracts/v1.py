@@ -134,6 +134,7 @@ class PipelineInput(BaseModel):
 
     contract_version: str = Field(default=CONTRACT_VERSION)
     text: str
+    user_id: Optional[str] = Field(default=None, description="发起请求的用户 ID（用于安全标记归属 + 会话绑定）")
     audio_path: Optional[str] = Field(
         default=None,
         description="可选，原始音频文件路径；用于语音情绪分析",

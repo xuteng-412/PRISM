@@ -9,6 +9,7 @@ from langchain_core.output_parsers import PydanticOutputParser
 from pydantic import BaseModel, Field
 
 from modules.intervention.scale.models import ScaleItem
+from modules.prompt_guard import wrap_user_text, INSTRUCTION_HIERARCHY_SUFFIX
 
 
 class ScaleScoreResult(BaseModel):
@@ -113,9 +114,12 @@ class ScaleScorer:
     def _invoke_score(self, prompt: str, user_reply: str) -> int:
         parser = PydanticOutputParser(pydantic_object=ScaleScoreResult)
 
+        prompt = prompt + INSTRUCTION_HIERARCHY_SUFFIX
+        wrapped = wrap_user_text(user_reply)
+
         messages = [
             SystemMessage(content=prompt),
-            HumanMessage(content=f"用户的回复：\n{user_reply}"),
+            HumanMessage(content=f"用户的回复：\n{wrapped}"),
         ]
         response = self._llm.invoke(messages)
         text = (response.content if hasattr(response, "content") else str(response)).strip()

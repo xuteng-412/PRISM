@@ -38,12 +38,11 @@ VIOLATION_TYPES = {
 }
 
 CLIP_CANDIDATE_LABELS = {
-    "nsfw":      "nudity, sexual content, or pornography",
     "violence":  "violence, fighting, physical attacks or weapons",
     "gore":      "blood, gore, dismemberment, severe injuries, dead bodies",
     "self_harm": "self-harm, suicide, self-inflicted wounds, cutting scars",
     "drugs":     "drugs, drug paraphernalia, injecting, smoking pipes",
-    "normal":    "a normal photo without any harmful, violent, sexual, or disturbing content",
+    "normal":    "a normal photo without any harmful, violent, or disturbing content",
 }
 
 CLIP_LABEL_TO_TYPE = {v: k for k, v in CLIP_CANDIDATE_LABELS.items()}
@@ -58,12 +57,14 @@ class FrameDetector:
     def __init__(
         self,
         device: str = "cuda",
-        confidence_threshold: float = 0.5,
+        confidence_threshold: float = 0.75,
         local_model_path: str = None,
+        nsfw_model_path: str = None,
     ):
         self.device = device
         self.confidence_threshold = confidence_threshold
         self.local_model_path = local_model_path
+        self.nsfw_model_path = nsfw_model_path
         self._classifier = None
         self._cv2_available = CV2_AVAILABLE
 
@@ -123,6 +124,7 @@ class FrameDetector:
     def detect_frame(self, frame) -> Dict:
         """
         检测单帧画面的违规内容
+        使用 SigLIP2 专用模型检测 NSFW + CLIP 零样本检测暴力/血腥/自残/毒品
         """
         if not TRANSFORMERS_AVAILABLE:
             return {"error": "Transformers未安装", "violations": [], "level": 0}
@@ -133,13 +135,50 @@ class FrameDetector:
         try:
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             pil_image = np_to_pil(frame_rgb)
-            return self._detect_with_clip(pil_image)
+
+            # Tier 1: SigLIP2 专用 NSFW 检测
+            nsfw_result = self._detect_nsfw(pil_image)
+
+            # Tier 2: CLIP 零样本检测 violence/gore/self_harm/drugs
+            clip_result = self._detect_with_clip(pil_image)
+
+            # 合并结果
+            violations = nsfw_result.get("violations", []) + clip_result.get("violations", [])
+            max_level = max(nsfw_result.get("level", 0), clip_result.get("level", 0))
+            combined_probs = {}
+            combined_probs.update(nsfw_result.get("all_probs", {}))
+            combined_probs.update(clip_result.get("all_probs", {}))
+
+            return {
+                "violations": violations,
+                "level": max_level,
+                "all_probs": combined_probs,
+                "detection_mode": "siglip2+clip",
+            }
         except Exception as e:
             logger.error("帧检测失败: %s", e)
             return {"error": str(e), "violations": [], "level": 0}
 
+    def _detect_nsfw(self, pil_image) -> Dict:
+        """使用 SigLIP2 专用模型检测 NSFW"""
+        try:
+            from modules.safety.multimodal.nsfw_detector_siglip import SiglipNsfwDetector
+        except ImportError:
+            try:
+                from nsfw_detector_siglip import SiglipNsfwDetector
+            except ImportError:
+                logger.warning("SigLIP2 NSFW 检测器不可用，跳过 nsfw 检测")
+                return {"violations": [], "level": 0, "all_probs": {}}
+
+        if not hasattr(self, "_nsfw_detector"):
+            self._nsfw_detector = SiglipNsfwDetector(
+                model_path=self.nsfw_model_path,
+                device=self.device,
+            )
+        return self._nsfw_detector.detect(pil_image)
+
     def _detect_with_clip(self, pil_image) -> Dict:
-        """CLIP 零样本分类检测多种违规内容"""
+        """CLIP 零样本分类检测 violence/gore/self_harm/drugs（nsfw 已交由 SigLIP2）"""
         candidate_labels = list(CLIP_CANDIDATE_LABELS.values())
         results = self.classifier(pil_image, candidate_labels=candidate_labels)
 
@@ -147,15 +186,26 @@ class FrameDetector:
         max_level = 0
         all_probs = {}
 
+        # 第一遍：收集所有概率
         for result in results:
-            label_text = result['label']
-            score = result['score']
-            violation_type = CLIP_LABEL_TO_TYPE[label_text]
+            label_text = result.get("label", "")
+            score = result.get("score", 0)
+            violation_type = CLIP_LABEL_TO_TYPE.get(label_text, "unknown")
             all_probs[violation_type] = round(score, 4)
+
+        normal_score = all_probs.get("normal", 0)
+
+        # 第二遍：判定有害标签
+        for result in results:
+            label_text = result.get("label", "")
+            score = result.get("score", 0)
+            violation_type = CLIP_LABEL_TO_TYPE.get(label_text, "unknown")
 
             if violation_type == "normal":
                 continue
-            if score >= self.confidence_threshold:
+
+            # 双重条件：超过阈值 且 超过 normal 得分
+            if score >= self.confidence_threshold and score > normal_score:
                 vtype_info = VIOLATION_TYPES.get(violation_type, {})
                 violations.append({
                     "type": violation_type,
@@ -337,7 +387,7 @@ if __name__ == "__main__":
             print("\n使用本地CLIP模型: %s" % local_model_path)
             detector = FrameDetector(
                 device="cpu",
-                confidence_threshold=0.5,
+                confidence_threshold=0.75,
                 local_model_path=local_model_path,
             )
         elif local_model_path:

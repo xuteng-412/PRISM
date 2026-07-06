@@ -922,62 +922,6 @@ body::after {
 }
 
 /* ============================================================
-   摄像头预览
-   ============================================================ */
-.camera-preview {
-    position: fixed;
-    bottom: 24px;
-    right: 24px;
-    width: 180px;
-    height: 135px;
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow-lg);
-    display: none;
-    z-index: 50;
-    object-fit: cover;
-    border: 3px solid var(--bg-surface);
-    cursor: pointer;
-    transition: all var(--duration-base) var(--ease-out);
-}
-
-.camera-preview.show {
-    display: block;
-    animation: camera-pop 0.35s var(--ease-spring) both;
-}
-
-@keyframes camera-pop {
-    from { transform: scale(0.8); opacity: 0; }
-    to { transform: scale(1); opacity: 1; }
-}
-
-.camera-preview:hover {
-    border-color: var(--primary);
-    transform: scale(1.03);
-    box-shadow: var(--shadow-xl);
-}
-
-/* ============================================================
-   快捷操作提示
-   ============================================================ */
-.camera-hint {
-    position: absolute;
-    top: -28px;
-    left: 50%;
-    transform: translateX(-50%);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: 11px;
-    padding: 4px 12px;
-    border-radius: var(--radius-full);
-    white-space: nowrap;
-    box-shadow: var(--shadow-sm);
-    pointer-events: none;
-    opacity: 0;
-    transition: opacity var(--duration-base) var(--ease-out);
-}
-.camera-preview:hover .camera-hint { opacity: 1; }
-
-/* ============================================================
    无障碍：焦点可见
    ============================================================ */
 :focus-visible {
@@ -1066,12 +1010,462 @@ body::after {
         height: 40px;
     }
 
-    .camera-preview {
-        width: 140px;
-        height: 105px;
-        bottom: 16px;
-        right: 12px;
-    }
 
     body::after { display: none; }
+}
+
+/* ============================================================
+   登录/注册弹窗
+   ============================================================ */
+.auth-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 10000;
+}
+.auth-overlay.hidden { display: none; }
+
+.auth-modal {
+    background: var(--bg-primary, #fff);
+    border-radius: 16px;
+    padding: 28px 32px 24px;
+    max-width: 400px;
+    width: 90%;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+    animation: modalSlideUp 0.35s ease;
+}
+
+.auth-icon {
+    font-size: 36px;
+    text-align: center;
+    margin-bottom: 4px;
+}
+
+.auth-modal h2 {
+    text-align: center;
+    font-size: 1.15rem;
+    margin-bottom: 16px;
+    color: var(--text-primary);
+}
+
+.auth-tabs {
+    display: flex;
+    gap: 0;
+    margin-bottom: 18px;
+    border-bottom: 2px solid var(--border, #eee);
+}
+.auth-tab {
+    flex: 1;
+    background: none;
+    border: none;
+    padding: 10px;
+    font-size: 0.9rem;
+    color: var(--text-muted, #999);
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -2px;
+    transition: color 0.2s, border-color 0.2s;
+}
+.auth-tab.active {
+    color: var(--primary, #8B9D83);
+    border-bottom-color: var(--primary, #8B9D83);
+    font-weight: 500;
+}
+
+.auth-form { width: 100%; }
+.auth-form.hidden { display: none; }
+
+.auth-field { margin-bottom: 12px; }
+.auth-field input {
+    width: 100%;
+    padding: 10px 14px;
+    border: 1px solid var(--border, #ddd);
+    border-radius: 8px;
+    font-size: 0.9rem;
+    background: var(--bg-primary, #fff);
+    color: var(--text-primary);
+    outline: none;
+    transition: border-color 0.2s;
+    box-sizing: border-box;
+}
+.auth-field input:focus {
+    border-color: var(--primary, #8B9D83);
+    box-shadow: 0 0 0 3px var(--primary-soft, rgba(139,157,131,0.12));
+}
+
+.auth-error {
+    color: #e74c3c;
+    font-size: 0.8rem;
+    margin: 0 0 8px;
+}
+.auth-error.hidden { display: none; }
+
+.auth-submit-btn {
+    width: 100%;
+    padding: 11px;
+    background: var(--primary, #7A8D72);
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    font-size: 0.95rem;
+    cursor: pointer;
+    font-weight: 500;
+    margin-top: 4px;
+    transition: background 0.2s;
+}
+.auth-submit-btn:hover { background: var(--primary-hover, #6B7E63); }
+.auth-submit-btn:disabled {
+    background: var(--text-muted, #ccc);
+    cursor: not-allowed;
+}
+
+/* 用户显示 */
+.user-display {
+    font-size: 0.85rem;
+    color: var(--text-secondary, #666);
+    font-weight: 500;
+    margin-right: 4px;
+}
+.logout-btn {
+    background: none;
+    border: none;
+    font-size: 14px;
+    cursor: pointer;
+    padding: 2px 4px;
+    opacity: 0.6;
+    transition: opacity 0.2s;
+}
+.logout-btn:hover { opacity: 1; }
+.logout-btn.hidden { display: none; }
+
+/* ============================================================
+   知情同意弹窗
+   ============================================================ */
+.consent-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.6);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 9999;
+    animation: consentFadeIn 0.3s ease;
+}
+
+.consent-overlay.hidden {
+    display: none;
+}
+
+@keyframes consentFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+.consent-modal {
+    background: var(--bg-primary, #fff);
+    border-radius: 16px;
+    padding: 24px 28px 20px;
+    max-width: 480px;
+    width: 90%;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+    animation: modalSlideUp 0.35s ease;
+}
+
+@keyframes modalSlideUp {
+    from { transform: translateY(30px); opacity: 0; }
+    to { transform: translateY(0); opacity: 1; }
+}
+
+.consent-icon {
+    font-size: 32px;
+    text-align: center;
+    margin-bottom: 6px;
+}
+
+.consent-modal h2 {
+    text-align: center;
+    font-size: 1.2rem;
+    margin-bottom: 10px;
+    color: var(--text-primary);
+}
+
+.consent-content {
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: var(--text-secondary, #555);
+}
+
+.consent-content ul {
+    padding-left: 16px;
+    margin: 8px 0;
+}
+
+.consent-content li {
+    margin-bottom: 6px;
+}
+
+.consent-content em {
+    color: var(--accent, #c0392b);
+    font-style: normal;
+    font-weight: 500;
+}
+
+.consent-cta {
+    text-align: center;
+    font-weight: 500;
+    margin-top: 10px;
+    color: var(--text-primary);
+}
+
+.consent-buttons {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 14px;
+    align-items: center;
+}
+
+.consent-buttons .btn-primary {
+    width: 100%;
+    background: var(--primary, #7A8D72);
+    color: #fff;
+    border: none;
+    padding: 12px 28px;
+    border-radius: 8px;
+    font-size: 0.95rem;
+    cursor: pointer;
+    font-weight: 500;
+    transition: background 0.2s ease;
+}
+.consent-buttons .btn-primary:hover {
+    background: var(--primary-hover, #6B7E63);
+}
+
+.consent-buttons .btn-secondary-outline {
+    background: transparent;
+    color: var(--text-muted, #999);
+    border: none;
+    padding: 8px 20px;
+    border-radius: 8px;
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.consent-buttons .btn-secondary-outline:hover {
+    color: var(--text-secondary, #666);
+    background: rgba(0, 0, 0, 0.03);
+}
+
+/* ============================================================
+   AI 标注（免责声明）
+   ============================================================ */
+.ai-disclaimer {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-light, rgba(0,0,0,0.06));
+    font-size: 0.75rem;
+    color: var(--text-muted, #aaa);
+    text-align: center;
+    font-style: italic;
+    opacity: 0.7;
+}
+
+/* ============================================================
+   通用工具类
+   ============================================================ */
+.hidden {
+    display: none !important;
+}
+
+/* ============================================================
+   个人中心按钮
+   ============================================================ */
+.profile-btn {
+    background: transparent;
+    border: 1px solid var(--border, #ddd);
+    border-radius: 8px;
+    padding: 6px 10px;
+    cursor: pointer;
+    font-size: 1.1rem;
+    transition: background 0.2s;
+}
+
+.profile-btn:hover {
+    background: rgba(0, 0, 0, 0.06);
+}
+
+/* ============================================================
+   个人中心弹窗
+   ============================================================ */
+.profile-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.4);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 2000;
+}
+
+.profile-overlay.hidden {
+    display: none;
+}
+
+.profile-modal {
+    background: var(--bg-white, #fff);
+    border-radius: 16px;
+    width: 90%;
+    max-width: 460px;
+    max-height: 85vh;
+    overflow-y: auto;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.15);
+    animation: profileSlideUp 0.25s ease-out;
+}
+
+@keyframes profileSlideUp {
+    from { opacity: 0; transform: translateY(24px); }
+    to   { opacity: 1; transform: translateY(0); }
+}
+
+.profile-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 20px 24px 12px;
+}
+
+.profile-header h2 {
+    font-size: 1.2rem;
+    font-weight: 600;
+    color: var(--text-primary, #222);
+    margin: 0;
+}
+
+.close-btn {
+    background: transparent;
+    border: none;
+    font-size: 1.5rem;
+    cursor: pointer;
+    color: var(--text-muted, #999);
+    padding: 4px 8px;
+    line-height: 1;
+}
+
+.close-btn:hover {
+    color: var(--text-primary, #222);
+}
+
+.profile-content {
+    padding: 0 24px 24px;
+}
+
+.profile-section {
+    margin-bottom: 20px;
+}
+
+.profile-section h3 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--text-primary, #333);
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-light, rgba(0,0,0,0.06));
+}
+
+.profile-info-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 6px;
+}
+
+.info-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 0;
+}
+
+.info-label {
+    font-size: 0.85rem;
+    color: var(--text-muted, #888);
+}
+
+.info-value {
+    font-size: 0.85rem;
+    color: var(--text-primary, #333);
+    font-weight: 500;
+    font-family: monospace;
+    max-width: 60%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.profile-hint {
+    font-size: 0.82rem;
+    color: var(--text-muted, #888);
+    margin-bottom: 10px;
+    line-height: 1.5;
+}
+
+.export-area {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.profile-input {
+    flex: 1;
+    padding: 8px 12px;
+    border: 1px solid var(--border, #ddd);
+    border-radius: 8px;
+    font-size: 0.9rem;
+    background: var(--bg-input, #f9f9f9);
+    color: var(--text-primary, #333);
+    outline: none;
+    transition: border-color 0.2s;
+}
+
+.profile-input:focus {
+    border-color: var(--accent, #8B9D83);
+}
+
+.export-area .btn-primary {
+    background: var(--accent, #8B9D83);
+    color: #fff;
+    border: none;
+    padding: 8px 18px;
+    border-radius: 8px;
+    font-size: 0.9rem;
+    cursor: pointer;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.export-area .btn-primary:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.export-status {
+    margin-top: 8px;
+    font-size: 0.82rem;
+    padding: 6px 10px;
+    border-radius: 6px;
+}
+
+.export-status.success {
+    color: #2d6a4f;
+    background: #d8f3dc;
+}
+
+.export-status.error {
+    color: #c1121f;
+    background: #ffccd5;
 }

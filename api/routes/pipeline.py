@@ -8,7 +8,11 @@ import os
 import tempfile
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+
+from modules.auth_deps import get_current_user_id
+from modules.file_upload_security import validate_upload
+from modules.ai_disclaimer import apply_disclaimer
 
 from pipeline.orchestrator import run_pipeline, run_video_pipeline
 from schemas.contracts import PipelineInput, PipelineOutput
@@ -17,9 +21,12 @@ router = APIRouter(prefix="/api/v1/pipeline", tags=["pipeline"])
 
 
 @router.post("/run", response_model=PipelineOutput)
-def pipeline_run(body: PipelineInput) -> PipelineOutput:
+def pipeline_run(body: PipelineInput, user_id: str = Depends(get_current_user_id)) -> PipelineOutput:
     """纯文本端到端管线。"""
-    return run_pipeline(body)
+    body.user_id = user_id
+    output = run_pipeline(body)
+    output.intervention["reply"] = apply_disclaimer(output.intervention.get("reply", ""))
+    return output
 
 
 @router.post("/run-with-audio", response_model=PipelineOutput)
@@ -27,8 +34,10 @@ async def pipeline_run_with_audio(
     audio: UploadFile = File(..., description="音频文件"),
     text: Optional[str] = Form(default=None, description="可选补充文本"),
     session_id: Optional[str] = Form(default=None, description="会话 ID"),
+    user_id: str = Depends(get_current_user_id),
 ) -> PipelineOutput:
     """音频端到端管线：一次 SenseVoice 调用 → 文本 + 情绪 → 管线。"""
+    await validate_upload(audio, category="audio")
     audio_bytes = await audio.read()
     suffix = os.path.splitext(audio.filename or "audio.wav")[1] or ".wav"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
@@ -74,10 +83,12 @@ async def pipeline_run_with_audio(
 
         inp = PipelineInput(
             text=transcribed_text,
+            user_id=user_id,
             pre_extracted_audio_emotion=pre_extracted_emotion,
             session_id=session_id,
         )
         result = run_pipeline(inp)
+        result.intervention["reply"] = apply_disclaimer(result.intervention.get("reply", ""))
         return result
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"音频管线失败: {exc}")
@@ -92,6 +103,7 @@ async def pipeline_run_with_video(
     audio: Optional[UploadFile] = File(default=None, description="可选独立音频文件"),
     safety_text: Optional[str] = Form(default="", description="可选安全检测文本（为空则用 ASR 产出）"),
     session_id: Optional[str] = Form(default=None, description="会话 ID"),
+    user_id: str = Depends(get_current_user_id),
 ) -> PipelineOutput:
     """视频端到端管线：预处理 → 安全 → 三模态情绪融合 → 路由 → 干预。
 
@@ -101,6 +113,7 @@ async def pipeline_run_with_video(
     - 三模态信号冲突时自动仲裁，mixed_signals 触发风险加分
     """
     # 保存视频临时文件
+    await validate_upload(video, category="video")
     video_bytes = await video.read()
     video_suffix = os.path.splitext(video.filename or "video.mp4")[1] or ".mp4"
     video_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=video_suffix)
@@ -110,6 +123,7 @@ async def pipeline_run_with_video(
     audio_path = None
     audio_tmp_path = None
     if audio:
+        await validate_upload(audio, category="audio")
         audio_bytes = await audio.read()
         audio_suffix = os.path.splitext(audio.filename or "audio.wav")[1] or ".wav"
         audio_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=audio_suffix)
@@ -127,7 +141,9 @@ async def pipeline_run_with_video(
             audio_path=audio_path,
             safety_text=safety_text or "",
             session_id=session_id,
+            user_id=user_id,
         )
+        result.intervention["reply"] = apply_disclaimer(result.intervention.get("reply", ""))
         return result
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"视频管线失败: {exc}")

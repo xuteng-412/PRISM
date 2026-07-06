@@ -1,10 +1,13 @@
 """InterventionService：干预闭环模块入口，按路由分支调度"""
 
 from __future__ import annotations
+import logging
 from typing import Optional
 
 from schemas.contracts import InterventionRequest, InterventionResult
 from modules.intervention.crisis_handler import CrisisHandler
+
+logger = logging.getLogger(__name__)
 
 
 class InterventionService:
@@ -98,6 +101,21 @@ class InterventionService:
                             "escalation_flag": completed.get("escalation_flag", False),
                         })
 
+                    # 写入 scale_screenings 表
+                    if completed:
+                        try:
+                            from core.memory.db_storage import DatabaseStorage
+                            DatabaseStorage.save_scale_screening(
+                                session_id=req.session_id,
+                                scale_type=completed.get("scale_name", "unknown"),
+                                state=completed.get("status", "completed"),
+                                scores=completed.get("scores"),
+                                total_score=float(completed.get("total_score", 0)) if completed.get("total_score") is not None else None,
+                                user_id=req.user_id or "",
+                            )
+                        except Exception:
+                            pass  # 非关键路径
+
                     # D10: 串行执行 — 检查 pending 队列，自动启动下一个量表
                     remaining = (completed or {}).get("pending_scales", [])
                     rejection_kw = ["不要", "先不谈", "太多了", "先不"]
@@ -134,6 +152,16 @@ class InterventionService:
                                 "scale_name": sn,
                                 "status": "abandoned",
                             })
+                            try:
+                                from core.memory.db_storage import DatabaseStorage
+                                DatabaseStorage.save_scale_screening(
+                                    session_id=req.session_id,
+                                    scale_type=sn,
+                                    state="abandoned",
+                                    user_id=req.user_id or "",
+                                )
+                            except Exception:
+                                pass
 
                 return InterventionResult(
                     reply=result.reply,
@@ -151,7 +179,7 @@ class InterventionService:
                 )
 
         # INTERVENTION TRACE — 分发分支
-        print("[PIPELINE:TRACE] INTERVENTION dispatch → %s" % route, flush=True)
+        logger.info("[PIPELINE:TRACE] INTERVENTION dispatch → %s", route)
 
         if route == "crisis":
             return self._get_crisis().handle(req)
@@ -171,6 +199,17 @@ class InterventionService:
                 if triggered_scales:
                     scale_name = triggered_scales[0]
                     reply = orch.start(scale_name, session)
+                    # 写入 scale_screenings（in_progress）
+                    try:
+                        from core.memory.db_storage import DatabaseStorage
+                        DatabaseStorage.save_scale_screening(
+                            session_id=req.session_id,
+                            scale_type=scale_name,
+                            state="in_progress",
+                            user_id=req.user_id or "",
+                        )
+                    except Exception:
+                        pass
                     pending = triggered_scales[1:]
                     if pending:
                         state_raw = session.metadata.scale_state
