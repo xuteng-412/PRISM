@@ -27,7 +27,7 @@ class HybridRetriever:
         self,
         chroma_store: ChromaStore,
         bm25_index: BM25Index,
-        classifier: QueryClassifier,
+        classifier: Optional[QueryClassifier] = None,
         source_weights: Optional[Dict[str, float]] = None,
         external_retriever: Optional["ExternalRetriever"] = None,
     ):
@@ -37,32 +37,14 @@ class HybridRetriever:
         self._source_weights = source_weights or {}
         self._external = external_retriever
 
+    # ── 公开 API ──────────────────────────────────────────────
+
     def retrieve(self, query: str, top_k: int = 3) -> List[str]:
-        """主检索入口，返回文本片段列表（复用原 KnowledgeRetriever 接口）"""
-        if not query.strip():
-            return []
-
-        # 1. 分类
-        classification = self._classifier.classify(query)
-        filter_meta = self._build_filter(classification)
-
-        # 2. 双路检索
-        dense_docs = self._search_chroma(
-            query, top_k=top_k * 3,
-            chroma_filter=filter_meta,
-        )
-        bm25_docs = self._search_bm25(
-            query, top_k=top_k * 3,
-            bm25_filter=filter_meta,
-        )
-
-        # 3. RRF 融合
-        combined = self._rrf_fuse(dense_docs, bm25_docs, top_k=top_k)
-
-        # 4. 返回文本片段
+        """主检索入口，返回文本片段列表"""
+        combined = self.retrieve_with_ids(query, top_k=top_k)
         results = [item["text"] for item in combined]
 
-        # 5. 外部 API fallback（知识库未覆盖内容 → Tavily 实时搜索）
+        # 外部 API fallback（知识库未覆盖内容 → Tavily 实时搜索）
         if self._external is not None:
             try:
                 supplements = self._external.search(query, results)
@@ -75,25 +57,63 @@ class HybridRetriever:
 
         return results
 
+    def retrieve_with_ids(self, query: str, top_k: int = 3) -> List[dict]:
+        """检索入口，返回带 doc ID 的结构化结果。用于评估。
+
+        Returns:
+            [{"id": "doc_xxx", "text": "...", "score": 0.85}, ...]
+        """
+        if not query.strip():
+            return []
+
+        # 双路检索（无分类器过滤）
+        dense_docs = self._search_chroma(
+            query, top_k=top_k * 3, chroma_filter={})
+        bm25_docs = self._search_bm25(
+            query, top_k=top_k * 3, bm25_filter={})
+
+        # RRF 融合
+        return self._rrf_fuse(dense_docs, bm25_docs, top_k=top_k)
+
+    def retrieve_dense_only(self, query: str, top_k: int = 3) -> List[dict]:
+        """Chroma-only 检索，无分类器过滤、无融合。消融实验用。
+
+        Returns:
+            [{"id": "doc_xxx", "text": "...", "score": 0.85}, ...]
+        """
+        if not query.strip():
+            return []
+        return self._search_chroma(query, top_k=top_k, chroma_filter={})
+
+    def retrieve_sparse_only(self, query: str, top_k: int = 3) -> List[dict]:
+        """BM25-only 检索，无分类器过滤、无融合。消融实验用。
+
+        Returns:
+            [{"id": "doc_xxx", "text": "...", "score": 0.85}, ...]
+        """
+        if not query.strip():
+            return []
+        return self._search_bm25(query, top_k=top_k, bm25_filter={})
+
+    # ── 内部分类与过滤 ──────────────────────────────────────
+
     def _build_filter(self, classification: QueryClassification) -> dict:
         """根据分类结果构建过滤条件"""
         filt: dict = {}
         src = classification.source
 
-        # Chroma 过滤只用 source，BM25 用 source + category
-        # 这里返回 BM25 用的 filter；Chroma 内部做 source-only 过滤
         if src == "private":
             filt["source"] = "private"
         elif src == "public":
             filt["source"] = "public"
         # src="both" 或 "all" → 不过滤 source
 
-        # category 过滤：如果有指定类别，BM25 用它
         if classification.categories:
-            # BM25 filter_meta 是精确匹配，多个 category 需要多次查询
-            pass  # 在 _search_bm25 里处理
+            filt["categories"] = list(classification.categories)
 
         return filt
+
+    # ── 双路检索实现 ────────────────────────────────────────
 
     def _search_chroma(
         self,
@@ -101,16 +121,25 @@ class HybridRetriever:
         top_k: int,
         chroma_filter: dict,
     ) -> List[dict]:
-        """Chroma 稠密检索"""
-        # Chroma 只用 source 过滤，不过滤 category
-        source_only = {}
+        """Chroma 稠密检索，支持 source + category 过滤"""
+        conditions = []
         if "source" in chroma_filter:
-            source_only["source"] = chroma_filter["source"]
+            conditions.append({"source": chroma_filter["source"]})
+        if "categories" in chroma_filter and chroma_filter["categories"]:
+            conditions.append({"category": {"$in": chroma_filter["categories"]}})
+
+        # ChromaDB where 要求单操作符；多个条件用 $and 组合
+        if len(conditions) == 0:
+            chroma_where = None
+        elif len(conditions) == 1:
+            chroma_where = conditions[0]
+        else:
+            chroma_where = {"$and": conditions}
 
         results = self._chroma.search(
             query=query,
             top_k=top_k,
-            filter_meta=source_only or None,
+            filter_meta=chroma_where,
             source_weights=self._source_weights,
         )
         return results
@@ -121,27 +150,38 @@ class HybridRetriever:
         top_k: int,
         bm25_filter: dict,
     ) -> List[dict]:
-        """BM25 关键词检索，支持多 category 合并"""
-        # 检查是否有多个 categories
+        """BM25 关键词检索，支持 source + 多 category 合并"""
+        categories = bm25_filter.get("categories", [])
+        source = bm25_filter.get("source")
+
+        if not categories:
+            # 无 category 过滤：只用 source 查一次（原有行为）
+            src_filter = {"source": source} if source else None
+            raw = self._bm25.search(query, top_k=top_k, filter_meta=src_filter)
+            return [
+                {"id": doc_id, "text": self._bm25._docs.get(doc_id, ""), "score": score}  # noqa: SLF001
+                for doc_id, score in raw
+            ]
+
+        # 多 category：每个 category 单独查，合并去重（保留最高分）
         all_results: Dict[str, Tuple[str, float]] = {}
+        for cat in categories:
+            cat_filter = {"category": cat}
+            if source:
+                cat_filter["source"] = source
+            raw = self._bm25.search(query, top_k=top_k, filter_meta=cat_filter)
+            for doc_id, score in raw:
+                if doc_id not in all_results or score > all_results[doc_id][1]:
+                    text = self._bm25._docs.get(doc_id, "")  # noqa: SLF001
+                    all_results[doc_id] = (text, score)
 
-        # 直接按 source 过滤检索
-        source_filter = {}
-        if "source" in bm25_filter:
-            source_filter["source"] = bm25_filter["source"]
-
-        raw = self._bm25.search(query, top_k=top_k, filter_meta=source_filter or None)
-        for doc_id, score in raw:
-            if doc_id not in all_results or score > all_results[doc_id][1]:
-                text = self._bm25._docs.get(doc_id, "")  # noqa: SLF001
-                all_results[doc_id] = (text, score)
-
-        # 按得分排序取 top_k
         sorted_results = sorted(all_results.items(), key=lambda x: x[1][1], reverse=True)
         return [
             {"id": doc_id, "text": text, "score": score}
             for doc_id, (text, score) in sorted_results[:top_k]
         ]
+
+    # ── 融合 ──────────────────────────────────────────────────
 
     def _rrf_fuse(
         self,

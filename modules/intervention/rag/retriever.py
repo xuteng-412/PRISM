@@ -1,7 +1,7 @@
-"""知识库检索器 v3：统一索引 + LLM 分类 + 混合检索 + 外部 API fallback
+"""知识库检索器 v3：统一索引 + 混合检索 + 外部 API fallback
 
 旧版为三层逐级回退（私有一公有—外部 API），详见 ADR-0006。
-v3 流程：LLM 分类 → Chroma 稠密 + BM25 关键词 → RRF 融合 → 外部 API fallback → top-3 文本
+v3 流程：Chroma 稠密 + BM25 关键词 → RRF 融合 → 外部 API fallback → top-3 文本
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from typing import List, Dict, Any, Optional
 
 from core.rag.bm25_index import BM25Index
 from core.rag.chroma_store import ChromaStore
-from core.rag.query_classifier import QueryClassifier, QueryClassification
 from core.rag.hybrid_retriever import HybridRetriever
 from core.rag.external_retriever import ExternalRetriever
 
@@ -90,17 +89,15 @@ class KnowledgeRetriever:
     内部升级为 HybridRetriever + ExternalRetriever（三层架构）
     """
 
-    def __init__(self, sources_path: Optional[Path] = None, llm=None):
+    def __init__(self, sources_path: Optional[Path] = None):
         """
         Args:
             sources_path: sources.json 路径
-            llm: LLM 适配器，用于 QueryClassifier。为 None 时延迟加载。
         """
         config = _load_sources(sources_path)
         self._config = config
         self._retrieval_config = config.get("retrieval", {"top_k": 3, "min_score": 0.5})
         self._source_weights = config.get("source_weights", {"private": 1.2, "public": 1.0})
-        self._llm = llm
 
         # 构建 BM25 索引
         self._bm25 = _build_bm25_from_jsonl(sources_path)
@@ -139,16 +136,9 @@ class KnowledgeRetriever:
         else:
             logger.info("Chroma 索引目录不存在，将仅使用 BM25 检索")
 
-        # Classifier
-        if self._llm is None:
-            from core.llm.base import get_llm_adapter
-            self._llm = get_llm_adapter('qwen')
-
-        classifier = QueryClassifier(llm=self._llm)
         self._hybrid = HybridRetriever(
             chroma_store=self._chroma,
             bm25_index=self._bm25,
-            classifier=classifier,
             source_weights=self._source_weights,
             external_retriever=self._external,
         )
@@ -156,7 +146,7 @@ class KnowledgeRetriever:
     def retrieve(self, query: str, top_k: int = 3) -> List[str]:
         """主检索入口：返回文本片段列表（兼容原接口）
 
-        流程：LLM 分类 → Chroma + BM25 → RRF 融合 → 外部 API fallback → 合并结果
+        流程：Chroma + BM25 → RRF 融合 → 外部 API fallback → 合并结果
         """
         top_k = top_k or self._retrieval_config.get("top_k", 3)
 
@@ -198,9 +188,8 @@ _retriever: Optional[KnowledgeRetriever] = None
 
 def get_knowledge_retriever(
     sources_path: Optional[Path] = None,
-    llm=None,
 ) -> KnowledgeRetriever:
     global _retriever
     if _retriever is None:
-        _retriever = KnowledgeRetriever(sources_path=sources_path, llm=llm)
+        _retriever = KnowledgeRetriever(sources_path=sources_path)
     return _retriever

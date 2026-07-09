@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 import logging
-from typing import Optional
+from typing import Optional, AsyncIterator
 
 from schemas.contracts import InterventionRequest, InterventionResult
 from modules.intervention.crisis_handler import CrisisHandler
@@ -243,3 +243,130 @@ class InterventionService:
             emergency_triggered=False,
             meta={"implementation": "stub"},
         )
+
+    async def astream_intervene(self, req: InterventionRequest) -> AsyncIterator[str]:
+        """流式干预入口。复制 intervene() 的路由分派逻辑，但以 AsyncIterator 产出 token。
+        量表进行中 / crisis 路由无需 LLM 调用，yield 完整回复为单个 chunk。
+        """
+        route = self._resolve_route(req)
+
+        # 量表进行中：不管路由走到哪，优先继续量表流程（非 LLM 调用，yield 单 chunk）
+        session = self._get_session(req.session_id)
+        if session is not None:
+            scale_state = session.metadata.scale_state
+            if scale_state and scale_state.get("status") == "in_progress":
+                orch = self._get_orchestrator()
+                result = orch.process_turn(req.user_text, session)
+                if result.is_complete:
+                    completed = session.metadata.scale_state
+                    if completed and completed.get("status") == "completed":
+                        session.metadata.scale_history.append({
+                            "scale_name": completed.get("scale_name"),
+                            "total_score": completed.get("total_score"),
+                            "level": completed.get("level"),
+                            "escalation_flag": completed.get("escalation_flag", False),
+                        })
+                        if completed:
+                            try:
+                                from core.memory.db_storage import DatabaseStorage
+                                DatabaseStorage.save_scale_screening(
+                                    session_id=req.session_id,
+                                    scale_type=completed.get("scale_name", "unknown"),
+                                    state=completed.get("status", "completed"),
+                                    scores=completed.get("scores"),
+                                    total_score=float(completed.get("total_score", 0)) if completed.get("total_score") is not None else None,
+                                    user_id=req.user_id or "",
+                                )
+                            except Exception:
+                                pass
+
+                        remaining = (completed or {}).get("pending_scales", [])
+                        rejection_kw = ["不要", "先不谈", "太多了", "先不"]
+                        should_abandon = any(kw in req.user_text for kw in rejection_kw)
+                        if remaining and not should_abandon:
+                            next_scale = remaining[0]
+                            next_pending = remaining[1:]
+                            next_reply = orch.start(next_scale, session)
+                            if next_pending:
+                                ns = session.metadata.scale_state
+                                if ns:
+                                    ns["pending_scales"] = next_pending
+                                    session.metadata.scale_state = ns
+                            yield result.reply + "\n\n" + next_reply
+                            return
+                        elif remaining and should_abandon:
+                            completed["pending_scales"] = []
+                            session.metadata.scale_state = completed
+                            for sn in remaining:
+                                session.metadata.scale_history.append({
+                                    "scale_name": sn,
+                                    "status": "abandoned",
+                                })
+                                try:
+                                    from core.memory.db_storage import DatabaseStorage
+                                    DatabaseStorage.save_scale_screening(
+                                        session_id=req.session_id,
+                                        scale_type=sn,
+                                        state="abandoned",
+                                        user_id=req.user_id or "",
+                                    )
+                                except Exception:
+                                    pass
+
+                yield result.reply  # 单 chunk，量表话术不用 LLM
+                return
+
+        # INTERVENTION TRACE
+        logger.info("[PIPELINE:TRACE] INTERVENTION dispatch (stream) → %s", route)
+
+        if route == "crisis":
+            result = self._get_crisis().handle(req)
+            yield result.reply  # 模板话术，单 chunk
+            return
+
+        if route == "general":
+            async for token in self._get_generator().astream_general(req):
+                yield token
+            return
+
+        if route == "comfort":
+            async for token in self._get_generator().astream_comfort(req):
+                yield token
+            return
+
+        if route == "knowledge":
+            session = self._get_session(req.session_id)
+            orch = self._get_orchestrator()
+            if session is not None and orch is not None:
+                triggered_scales = orch.should_trigger(req.user_text, req.emotion or {})
+                if triggered_scales:
+                    scale_name = triggered_scales[0]
+                    reply = orch.start(scale_name, session)
+                    try:
+                        from core.memory.db_storage import DatabaseStorage
+                        DatabaseStorage.save_scale_screening(
+                            session_id=req.session_id,
+                            scale_type=scale_name,
+                            state="in_progress",
+                            user_id=req.user_id or "",
+                        )
+                    except Exception:
+                        pass
+                    pending = triggered_scales[1:]
+                    if pending:
+                        state_raw = session.metadata.scale_state
+                        if state_raw:
+                            state_raw["pending_scales"] = pending
+                            session.metadata.scale_state = state_raw
+                    yield reply  # 量表启动话术，单 chunk
+                    return
+
+            enriched_query = req.user_text
+            if session is not None:
+                from modules.intervention.rag.scale_feedback import enrich_query_with_scale
+                enriched_query = enrich_query_with_scale(req.user_text, session)
+            async for token in self._get_generator().astream_knowledge(req, enriched_query=enriched_query):
+                yield token
+            return
+
+        yield "[placeholder] 待实现"

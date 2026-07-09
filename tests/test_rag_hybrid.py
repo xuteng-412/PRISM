@@ -149,3 +149,87 @@ class TestHybridRetriever:
         for k in [1, 2, 3]:
             results = retriever.retrieve("认知 焦虑 治疗", top_k=k)
             assert len(results) <= k
+
+    def test_retrieve_with_ids_returns_structured_results(self, retriever):
+        """retrieve_with_ids 返回带 id 的结构化结果"""
+        results = retriever.retrieve_with_ids("认知行为疗法", top_k=3)
+
+        assert len(results) > 0
+        assert isinstance(results, list)
+        assert isinstance(results[0], dict)
+        assert "id" in results[0]
+        assert "text" in results[0]
+        assert "score" in results[0]
+        # ID 应该是 doc 格式
+        assert results[0]["id"].startswith("doc_")
+
+    def test_retrieve_dense_only_returns_chroma_results(self, retriever):
+        """dense_only 返回 Chroma 结果"""
+        results = retriever.retrieve_dense_only("焦虑", top_k=3)
+        assert isinstance(results, list)
+        # 返回结构化 dict
+        if results:
+            assert "id" in results[0]
+
+    def test_retrieve_sparse_only_returns_bm25_results(self, retriever):
+        """sparse_only 返回 BM25 结果"""
+        results = retriever.retrieve_sparse_only("焦虑", top_k=3)
+        assert isinstance(results, list)
+        if results:
+            assert "id" in results[0]
+
+    def test_retrieve_with_ids_returns_results_without_classifier(self):
+        """无分类器时 retrieve_with_ids 正常返回 RRF 融合结果"""
+        bm25 = BM25Index()
+        bm25.add("doc_a", "CBT 认知行为疗法治疗焦虑",
+                  {"source": "public", "category": "coping_strategies"})
+        bm25.add("doc_b", "舍曲林是SSRI抗抑郁药物",
+                  {"source": "public", "category": "medication_knowledge"})
+
+        emb_fn = TestEmbedding()
+        chroma = ChromaStore(collection_name="no_clf_test", embedding_fn=emb_fn, persist_dir=None)
+        chroma.add(
+            ids=["doc_a", "doc_b"],
+            texts=["CBT 认知行为疗法治疗焦虑", "舍曲林是SSRI抗抑郁药物"],
+            metadatas=[
+                {"source": "public", "category": "coping_strategies"},
+                {"source": "public", "category": "medication_knowledge"},
+            ],
+        )
+
+        # 不传 classifier
+        ret = HybridRetriever(chroma_store=chroma, bm25_index=bm25)
+
+        # 药物查询应能召回用药文档
+        results = ret.retrieve_with_ids("抗抑郁药物", top_k=3)
+        retrieved_ids = [d["id"] for d in results]
+        assert "doc_b" in retrieved_ids
+        assert len(results) > 0
+
+    def test_hybrid_retrieval_fuses_dense_and_sparse(self):
+        """无分类器 hybrid：dense + BM25 RRF 融合正常"""
+        bm25 = BM25Index()
+        bm25.add("doc_1", "CBT 认知行为疗法", {"source": "public", "category": "coping_strategies"})
+        bm25.add("doc_2", "舍曲林副作用恶心头晕", {"source": "public", "category": "medication_knowledge"})
+        bm25.add("doc_3", "失眠的认知行为干预", {"source": "public", "category": "sleep_health"})
+
+        emb_fn = TestEmbedding()
+        chroma = ChromaStore(collection_name="hybrid_fuse_test", embedding_fn=emb_fn, persist_dir=None)
+        chroma.add(
+            ids=["doc_1", "doc_2", "doc_3"],
+            texts=["CBT 认知行为疗法", "舍曲林副作用恶心头晕", "失眠的认知行为干预"],
+            metadatas=[
+                {"source": "public", "category": "coping_strategies"},
+                {"source": "public", "category": "medication_knowledge"},
+                {"source": "public", "category": "sleep_health"},
+            ],
+        )
+
+        # 不传 classifier
+        ret = HybridRetriever(chroma_store=chroma, bm25_index=bm25)
+        results = ret.retrieve_with_ids("认知 药物", top_k=3)
+        retrieved_ids = [d["id"] for d in results]
+
+        # 应有结果返回
+        assert len(results) > 0
+        # 相关文档应在结果中（无过滤）

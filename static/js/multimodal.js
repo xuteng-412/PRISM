@@ -513,6 +513,10 @@ function cancelCurrentRequest() {
         STATE.abortController.abort();
         STATE.abortController = null;
     }
+    if (STATE.streamAbortController) {
+        STATE.streamAbortController.abort();
+        STATE.streamAbortController = null;
+    }
 }
 
 function updateSessionStatus() {
@@ -567,12 +571,12 @@ function getErrorMessage(status) {
     return '抱歉，发生了错误。请稍后重试。';
 }
 
-/** 创建带超时的 fetch */
+/** 创建带超时 + 自动认证的 fetch */
 function fetchWithTimeout(url, options = {}, timeout = REQUEST_TIMEOUT_MS) {
     STATE.abortController = new AbortController();
     const timer = setTimeout(() => STATE.abortController.abort(), timeout);
 
-    return fetch(url, {
+    return authFetch(url, {
         ...options,
         signal: STATE.abortController.signal
     }).finally(() => clearTimeout(timer));
@@ -636,6 +640,65 @@ function showError(content) {
 
 
 // ============================================================
+// 流式消息 DOM 辅助
+// ============================================================
+/** 创建空 AI 气泡，带 .streaming class，显示闪烁光标 */
+function createStreamingMessageBubble() {
+    const welcomeMsg = chatMessages.querySelector('.welcome-message');
+    if (welcomeMsg) welcomeMsg.remove();
+
+    const messageDiv = document.createElement('div');
+    messageDiv.className = 'message ai streaming';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'message-avatar';
+    avatar.textContent = '🤖';
+
+    const content = document.createElement('div');
+    content.className = 'message-content';
+
+    const timeDiv = document.createElement('div');
+    timeDiv.className = 'message-time';
+    timeDiv.textContent = new Date().toLocaleTimeString('zh-CN', {
+        hour: '2-digit', minute: '2-digit'
+    });
+    content.appendChild(timeDiv);
+
+    messageDiv.appendChild(avatar);
+    messageDiv.appendChild(content);
+    chatMessages.appendChild(messageDiv);
+    return messageDiv;
+}
+
+/** 更新流式气泡文字，保留时间戳 */
+function updateStreamingMessage(messageDiv, text) {
+    const content = messageDiv.querySelector('.message-content');
+    const timeDiv = content.querySelector('.message-time');
+    content.innerHTML = htmlEscape(text);
+    content.appendChild(timeDiv);
+    if (shouldAutoScroll()) scrollChat();
+}
+
+/** 完成流式：移除 .streaming，时间戳保留 */
+function finalizeStreamingMessage(messageDiv, text) {
+    updateStreamingMessage(messageDiv, text);
+    messageDiv.classList.remove('streaming');
+}
+
+/** 往已完成的气泡追加音频播放器 */
+function appendAudioToMessage(messageDiv, audioBase64) {
+    const content = messageDiv.querySelector('.message-content');
+    const player = document.createElement('div');
+    player.className = 'audio-player';
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.src = `data:audio/mpeg;base64,${audioBase64}`;
+    player.appendChild(audio);
+    content.appendChild(player);
+}
+
+
+// ============================================================
 // 文本聊天
 // ============================================================
 /**
@@ -644,13 +707,17 @@ function showError(content) {
  *                                     留空则从输入框读取
  */
 async function sendMessage(messageOverride) {
+    sendMessageStream(messageOverride);
+}
+
+/** 流式消息：fetch + ReadableStream 解析 SSE，逐 token 增量渲染 */
+async function sendMessageStream(messageOverride) {
     const message = messageOverride != null
         ? String(messageOverride).trim()
         : messageInput.value.trim();
 
     if (!message || STATE.loading) return;
 
-    // 用户手动输入时添加用户消息 + 清空输入框
     if (!messageOverride) {
         addMessage(message, true);
         messageInput.value = '';
@@ -660,66 +727,113 @@ async function sendMessage(messageOverride) {
     setLoading(true);
     showTyping();
 
+    STATE.streamAbortController = new AbortController();
+    let streamMessageDiv = null;
+    let fullText = '';
+    let meta = null;
+
     try {
-        const response = await fetchWithTimeout(`${API_BASE}/chat`, {
+        const response = await authFetch(`${API_BASE}/chat/stream`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message: message,
                 session_id: STATE.sessionId,
                 enable_thought_chain: true,
                 enable_emotion_analysis: true
-            })
+            }),
+            signal: STATE.streamAbortController.signal
         });
 
         if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${response.status}`);
         }
-
-        const data = await response.json();
-        STATE.abortController = null;
-
-        STATE.sessionId = data.session_id;
-        updateSessionStatus();
 
         hideTyping();
+        streamMessageDiv = createStreamingMessageBubble();
 
-        // 安全告警：高风险内容（自伤/自杀/暴力）触发
-        if (data.safety_alert) {
-            addMessage(
-                '⚠️ 系统检测到高风险内容。如果您正处于危机中，请立即拨打心理援助热线：400-161-9995 或 120。',
-                false
-            );
-            // safety_alert 已显示告警文案，不再重复添加 data.response
-        } else {
-            let audioBase64 = null;
-            if (STATE.ttsEnabled && data.response) {
-                audioBase64 = await fetchTTS(data.response);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop();
+
+            for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+
+                try {
+                    const event = JSON.parse(line.slice(6));
+
+                    switch (event.type) {
+                        case 'meta':
+                            meta = event;
+                            STATE.sessionId = event.session_id;
+                            updateSessionStatus();
+                            if (event.emotion_analysis) {
+                                updateEmotionPanel(event.emotion_analysis);
+                            }
+                            break;
+
+                        case 'delta':
+                            fullText += event.token;
+                            updateStreamingMessage(streamMessageDiv, fullText);
+                            break;
+
+                        case 'done':
+                            finalizeStreamingMessage(streamMessageDiv, fullText);
+
+                            if (meta && meta.safety_alert) {
+                                addMessage(
+                                    '⚠️ 系统检测到高风险内容。如果您正处于危机中，请立即拨打心理援助热线：400-161-9995 或 120。',
+                                    false
+                                );
+                            } else if (!fullText) {
+                                updateStreamingMessage(streamMessageDiv, '抱歉，未能生成回复，请重试。');
+                                streamMessageDiv.classList.remove('streaming');
+                            }
+
+                            if (STATE.ttsEnabled && fullText) {
+                                const audioBase64 = await fetchTTS(fullText);
+                                if (audioBase64) appendAudioToMessage(streamMessageDiv, audioBase64);
+                            }
+                            break;
+
+                        case 'error':
+                            updateStreamingMessage(streamMessageDiv,
+                                fullText + '\n\n[回复中断：' + (event.message || '发生错误') + ']');
+                            streamMessageDiv.classList.remove('streaming');
+                            break;
+                    }
+                } catch (e) {
+                    // 非 JSON 行，跳过
+                }
             }
-
-            if (data.response) {
-                addMessage(data.response, false, audioBase64);
-            } else {
-                addMessage('抱歉，未能生成回复，请重试。', false);
-            }
-        }
-
-        if (data.emotion_analysis) {
-            updateEmotionPanel(data.emotion_analysis);
         }
 
     } catch (error) {
-        STATE.abortController = null;
-        if (error.name === 'AbortError') {
-            showError('请求超时，请检查网络后重试。');
+        if (streamMessageDiv && fullText) {
+            streamMessageDiv.classList.remove('streaming');
         } else {
-            const status = error.message.startsWith('HTTP ')
-                ? parseInt(error.message.slice(5), 10)
-                : 0;
-            console.error('Chat error:', error);
-            showError(getErrorMessage(status));
+            hideTyping();
+            if (error.name === 'AbortError') {
+                showError('请求已取消。');
+            } else {
+                const status = error.message.startsWith('HTTP ')
+                    ? parseInt(error.message.slice(5), 10)
+                    : 0;
+                console.error('Chat stream error:', error);
+                showError(getErrorMessage(status));
+            }
         }
     } finally {
+        STATE.streamAbortController = null;
         setLoading(false);
     }
 }
@@ -940,7 +1054,7 @@ async function checkFileSafety(file, type) {
         const formData = new FormData();
         formData.append(type, file, file.name);
 
-        const response = await fetch(`${API_BASE}/multimodal/safety/${type}`, {
+        const response = await authFetch(`${API_BASE}/multimodal/safety/${type}`, {
             method: 'POST',
             body: formData
         });
@@ -991,7 +1105,7 @@ async function sendMultimodalChat(file, mime, name) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
-        });
+        }, 120000);  // 视频安全+ASR+LLM+TTS 链路长，给 2 分钟
 
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);

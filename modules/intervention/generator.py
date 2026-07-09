@@ -1,8 +1,9 @@
 """InterventionReplyGenerator：LCEL 链式 prompt 构建 + LLM 调用"""
 
 from __future__ import annotations
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, AsyncIterator
 
+from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda
@@ -142,6 +143,86 @@ class InterventionReplyGenerator:
             session.add_ai_message(ai_reply)
         except Exception:
             pass
+
+    # ── streaming (async) methods ──────────────────────────
+
+    async def astream_comfort(self, req: InterventionRequest) -> AsyncIterator[str]:
+        """安抚路由流式生成：绕过 LCEL，直接调用 self._llm.astream()"""
+        emotion = req.emotion or {}
+        system_text = COMFORT_SYSTEM_PROMPT.format(
+            primary_emotion=emotion.get("primary_emotion", "neutral"),
+            intensity=emotion.get("intensity", 0.5),
+            risk=emotion.get("risk", 0.0),
+            conversation_history=self._format_history(req.session_id),
+        )
+        system_text = system_text + INSTRUCTION_HIERARCHY_SUFFIX
+        wrapped = wrap_user_text(req.user_text)
+
+        messages = [SystemMessage(content=system_text), HumanMessage(content=wrapped)]
+        full_reply: list[str] = []
+
+        async for chunk in self._llm.astream(messages):
+            full_reply.append(chunk)
+            yield chunk
+
+        self._save_turn(req.session_id, req.user_text, "".join(full_reply))
+
+    async def astream_general(self, req: InterventionRequest) -> AsyncIterator[str]:
+        """通用路由流式生成"""
+        emotion = req.emotion or {}
+        system_text = GENERAL_SYSTEM_PROMPT.format(
+            primary_emotion=emotion.get("primary_emotion", "neutral"),
+            intensity=emotion.get("intensity", 0.5),
+            risk=emotion.get("risk", 0.0),
+            conversation_history=self._format_history(req.session_id),
+        )
+        system_text = system_text + INSTRUCTION_HIERARCHY_SUFFIX
+        wrapped = wrap_user_text(req.user_text)
+
+        messages = [SystemMessage(content=system_text), HumanMessage(content=wrapped)]
+        full_reply: list[str] = []
+
+        async for chunk in self._llm.astream(messages):
+            full_reply.append(chunk)
+            yield chunk
+
+        self._save_turn(req.session_id, req.user_text, "".join(full_reply))
+
+    async def astream_knowledge(self, req: InterventionRequest,
+                                 enriched_query: str = None) -> AsyncIterator[str]:
+        """知识路由流式生成：RAG 检索在流式开始前同步完成"""
+        emotion = req.emotion or {}
+
+        if enriched_query:
+            query = enriched_query
+        else:
+            query = req.user_text
+            if emotion.get("primary_emotion"):
+                query = f"{emotion['primary_emotion']} {query}"
+
+        docs = []
+        if self._retriever:
+            docs = self._retriever.retrieve(query, top_k=3)
+        knowledge_text = "\n".join(f"- {d}" for d in docs) if docs else "（知识库暂无相关内容）"
+
+        system_text = KNOWLEDGE_SYSTEM_PROMPT.format(
+            primary_emotion=emotion.get("primary_emotion", "neutral"),
+            intensity=emotion.get("intensity", 0.5),
+            risk=emotion.get("risk", 0.0),
+            retrieved_knowledge=knowledge_text,
+            conversation_history=self._format_history(req.session_id),
+        )
+        system_text = system_text + INSTRUCTION_HIERARCHY_SUFFIX
+        wrapped = wrap_user_text(req.user_text)
+
+        messages = [SystemMessage(content=system_text), HumanMessage(content=wrapped)]
+        full_reply: list[str] = []
+
+        async for chunk in self._llm.astream(messages):
+            full_reply.append(chunk)
+            yield chunk
+
+        self._save_turn(req.session_id, req.user_text, "".join(full_reply))
 
     # ── generate methods ────────────────────────────────────
 

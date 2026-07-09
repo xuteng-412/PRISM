@@ -249,6 +249,115 @@ def run_pipeline(
     )
 
 
+def run_pipeline_pre(
+    inp: PipelineInput,
+    *,
+    services: Optional[PipelineServices] = None,
+    settings: Optional[Settings] = None,
+) -> dict:
+    """运行管线前置三阶段（Safety → Emotion → Router），不执行 Intervention。
+    返回 dict 包含 safety / emotion / route / stopped_after_safety / text / user_id / session_id，
+    供流式端点生成 InterventionRequest 并自行处理流式生成。
+    """
+    cfg = settings if settings is not None else default_settings
+    svc = services if services is not None else get_pipeline_services(cfg)
+
+    # ── Safety ──
+    safety_req = SafetyCheckRequest(
+        contract_version=inp.contract_version,
+        text=inp.text,
+        session_id=inp.session_id,
+    )
+    safety = svc.safety.check(safety_req)
+    safety_dict = safety.model_dump()
+
+    # 安全标记累积升级规则（同 Graph node）
+    user_id = inp.user_id
+    session_id = inp.session_id or ""
+    if user_id and safety_dict.get("level", 0) >= 1:
+        recorder = SafetyFlagRecorder()
+        acc_result = recorder.evaluate(
+            user_id=user_id,
+            session_id=session_id,
+            level=safety_dict["level"],
+            blocked=safety_dict.get("blocked", False),
+            matched_terms=safety_dict.get("matched_terms", []),
+        )
+        if acc_result.get("escalated"):
+            safety_dict["level"] = acc_result["final_level"]
+            safety_dict["blocked"] = acc_result["final_blocked"]
+            safety_dict["meta"] = dict(
+                safety_dict.get("meta", {}),
+                flag_escalated=True,
+                recent_warnings=acc_result.get("recent_warnings", 0),
+                threshold=acc_result.get("threshold", 3),
+            )
+
+    logger.info("[PIPELINE:TRACE] SAFETY level=%d blocked=%s terms=%s",
+                 safety_dict.get("level", 0),
+                 safety_dict.get("blocked", False),
+                 safety_dict.get("matched_terms", []))
+
+    stopped_after_safety = bool(safety_dict.get("blocked") or safety_dict.get("level", 0) >= EMERGENCY_SAFETY_LEVEL)
+
+    # ── Emotion + Router ──
+    if stopped_after_safety:
+        # 安全短路：注入占位 emotion + crisis 路由
+        emotion_dict = EmotionTags(
+            primary_emotion="distress",
+            intensity=1.0,
+            risk=1.0,
+            modality_notes={"shortcut": "safety_emergency"},
+        ).model_dump()
+        route_dict = RouteDecision(
+            route="crisis",
+            reason="safety_blocked_or_emergency_level",
+            confidence=1.0,
+        ).model_dump()
+    else:
+        emotion_req = EmotionAnalyzeRequest(
+            contract_version=inp.contract_version,
+            text=inp.text,
+            audio_path=inp.audio_path,
+            pre_extracted_audio_emotion=inp.pre_extracted_audio_emotion,
+            pre_extracted_visual_emotion=None,
+            safety=safety_dict,
+            session_id=inp.session_id,
+        )
+        emotion_tags = svc.emotion.analyze(emotion_req)
+        emotion_dict = emotion_tags.model_dump()
+
+        logger.info("[PIPELINE:TRACE] EMOTION primary=%s intensity=%.2f risk=%.2f",
+            emotion_dict.get("primary_emotion", "?"),
+            float(emotion_dict.get("intensity", 0)),
+            float(emotion_dict.get("risk", 0)),
+        )
+
+        route_req = RouteRequest(
+            contract_version=inp.contract_version,
+            emotion=emotion_dict,
+            safety=safety_dict,
+        )
+        route_decision = svc.router.route(route_req)
+        route_dict = route_decision.model_dump()
+
+        logger.info("[PIPELINE:TRACE] ROUTE → %s confidence=%.2f reason=%s",
+            route_dict.get("route", "?"),
+            float(route_dict.get("confidence", 0)),
+            route_dict.get("reason", ""),
+        )
+
+    return {
+        "safety": safety_dict,
+        "emotion": emotion_dict,
+        "route": route_dict,
+        "stopped_after_safety": stopped_after_safety,
+        "text": inp.text,
+        "user_id": user_id,
+        "session_id": session_id,
+    }
+
+
 def validate_stages(
     safety: SafetyCheckResult,
     emotion: EmotionTags,

@@ -107,6 +107,7 @@ class InterventionRequest(BaseModel):
 
     contract_version: str = Field(default=CONTRACT_VERSION)
     user_text: str
+    user_id: Optional[str] = None
     route: Dict[str, Any] = Field(..., description="RouteDecision.model_dump()")
     emotion: Dict[str, Any] = Field(..., description="EmotionTags.model_dump()")
     safety: Dict[str, Any] = Field(..., description="SafetyCheckResult.model_dump()")

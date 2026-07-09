@@ -59,7 +59,7 @@
   },
   "embedding": {
     "provider": "ollama",
-    "model": "nomic-embed-text",
-    "dimension": 768
+    "model": "bge-m3",
+    "dimension": 1024
   }
 }

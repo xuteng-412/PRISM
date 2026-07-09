@@ -51,6 +51,8 @@ services:
     expose:
       - "8000"
     depends_on:
+      mysql:
+        condition: service_healthy
       redis:
         condition: service_started
     tmpfs:
@@ -75,6 +77,23 @@ services:
       therapy-agent:
         condition: service_healthy
 
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-prism_db}
+    expose:
+      - "3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -89,4 +108,5 @@ services:
       retries: 3
 
 volumes:
+  mysql_data:
   redis_data:

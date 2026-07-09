@@ -15,11 +15,7 @@ from multimodal.audio_emotion import AudioEmotionResult, get_audio_emotion_recog
 from multimodal.emotion_fusion import EmotionSignal, FusedEmotionResult, build_signal, fuse_emotions
 
 from modules.emotion.base import TextEmotionEngine, TextEmotionResult
-from modules.emotion.keyword_engine import (
-    _EMOTION_RISK_BASE as _DEFAULT_EMOTION_RISK_BASE,
-    _INTENSITY_KEYWORDS,
-    KeywordEmotionEngine,
-)
+from modules.emotion.keyword_engine import _INTENSITY_KEYWORDS, KeywordEmotionEngine
 
 _CONFLICT_PENALTY = 0.7
 _CONFLICT_MAX_CONFIDENCE = 0.6
@@ -39,7 +35,7 @@ class EmotionService:
         self._last_text_result: Optional[TextEmotionResult] = None
         # risk formula config, defaults to hardcoded values if not provided
         cfg = risk_config or {}
-        self._risk_emotion_base: dict = cfg.get("emotion_base", _DEFAULT_EMOTION_RISK_BASE)
+        self._risk_emotion_base: dict = cfg.get("emotion_base", {})
         self._risk_intensity_weight: float = float(cfg.get("intensity_weight", 0.25))
         self._risk_safety_weight: float = float(cfg.get("safety_weight", 0.20))
 

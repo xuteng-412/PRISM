@@ -29,19 +29,6 @@ _INTENSITY_KEYWORDS = [
     "严重", "非常", "特别", "极了", "死", "完全", "一直",
 ]
 
-# -- 情绪风险基准 --
-_EMOTION_RISK_BASE: Dict[str, float] = {
-    "fear": 0.6,
-    "anger": 0.5,
-    "stress": 0.5,
-    "anxiety": 0.4,
-    "sadness": 0.4,
-    "confusion": 0.2,
-    "happiness": 0.0,
-    "neutral": 0.0,
-}
-
-
 class KeywordEmotionEngine:
     """基于正则关键词匹配的文本情绪分类引擎。"""
 
@@ -49,7 +36,6 @@ class KeywordEmotionEngine:
         self._keyword_groups: Dict[str, list] = _KEYWORD_GROUPS
         self._supported = _SUPPORTED_EMOTIONS
         self._intensity_keywords = _INTENSITY_KEYWORDS
-        self._risk_base = _EMOTION_RISK_BASE
 
     def predict(self, text: str) -> TextEmotionResult:
         lowered = text.lower()
