@@ -6,7 +6,7 @@
 
 ## 1. 总体目标
 
-构建**多模态输入（音/视/文）→ 安全过滤 → 情感与结构标签 → 智能路由 → 干预闭环（安抚 / 知识 / 危机）**的端到端能力，对外以 **FastAPI** 暴露统一接口，内部以 **LangChain 风格链路与 Runnable** 组织核心逻辑，底层可对接 **向量库（Milvus/Chroma）**、**轻量/大模型（Qwen 系等）**及 **TTS**。
+构建**多模态输入（音/视/文）→ 安全过滤 → 情感与结构标签 → 智能路由 → 干预闭环（通用 / 知识 / 安抚 / 危机）**的端到端能力，对外以 **FastAPI** 暴露统一接口，内部以 **LangChain 风格链路与 Runnable** 组织核心逻辑，底层可对接 **向量库（Milvus/Chroma）**、**轻量/大模型（Qwen 系等）**及 **TTS**。
 
 ---
 
@@ -19,7 +19,7 @@
 | 客户端入口 | Web 或硬件客户端；音视频与文本上行 | `api/routes/multimodal.py`、`static/`、`run_server.py` |
 | 安全过滤器 | 敏感词库、正则、分级（如 L1 紧急 / L2 记录） | **`modules/safety/`**（Mock/Stub，`MOCK_SAFETY`）；规划将词库与正则迁入并实现 |
 | 情感分析 + 上下文增强 | 多模态情感、融合标签 | `multimodal/`（ASR、表情、音频情感、`emotion_fusion.py`） |
-| 路由决策中心 | `route(emotion, intensity, risk)` → `comfort` / `knowledge` / `crisis` | **`modules/router/`**（`MOCK_ROUTER`）；与 `TherapyChain` 对齐或拆分 |
+| 路由决策中心 | `route(emotion, intensity, risk)` → `general` / `knowledge` / `comfort` / `crisis` | **`modules/router/`**（`MOCK_ROUTER`）；与 `TherapyChain` 对齐或拆分 |
 | 情绪安抚链 | LLM + CoT：共情 → 分析 → 建议 | `core/chain/therapy_chain.py`、`config/prompts.py` |
 | 知识检索链 | RAG：embedding + top-k + LLM | **规划**：`core/rag/`（retriever、chunk、Milvus/Chroma 适配） |
 | 危机干预链 | 脚本 + `emergency_notify()` 模拟 | **规划**：`core/crisis/`（脚本模板、`emergency_notify`）；与现有 `safety_alert` 打通 |
@@ -57,8 +57,8 @@
 
 ### 阶段 C：智能路由
 
-- **规则示例**：Risk ≥ 0.7 → crisis；0.3–0.7 → knowledge；其余 → comfort。
-- **接口**：`get_route(tags) -> Literal["comfort","knowledge","crisis"]`。
+- **规则示例**：Risk ≥ 0.7 → crisis；0.5–0.7 → comfort（中高风险先安抚）；0.1–0.5 → knowledge（低风险给知识科普）；< 0.1 → general（无风险闲聊）。
+- **接口**：`get_route(tags) -> Literal["general","knowledge","comfort","crisis"]`。
 - **可选**：不满足规则覆盖率时用 MLP/随机森林学习 `route`（离线训练，在线只做推理）。
 
 ### 阶段 D：干预闭环

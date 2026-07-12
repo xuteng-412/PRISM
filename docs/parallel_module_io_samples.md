@@ -52,7 +52,7 @@
 | **样例文件** | `samples/router_request.json` → `samples/router_response.json` |
 
 **请求要点**：`emotion`、`safety` 分别为 **`EmotionTags`** 与 **`SafetyCheckResult`** 的 dict。  
-**Stub 路由规则**（`MOCK_ROUTER=false`）：`risk ≥ 0.7` → `crisis`；`0.3 ≤ risk < 0.7` → `knowledge`；否则 `comfort`。Mock 下恒为 `comfort / mock_default`。
+**路由规则**（`MOCK_ROUTER=false`）：`risk ≥ 0.7` → `crisis`；`0.5 ≤ risk < 0.7` → `comfort`（中高风险先安抚）；`0.1 ≤ risk < 0.5` → `knowledge`（低风险给知识科普）；`risk < 0.1` → `general`（无风险闲聊）。Mock 下恒为 `comfort / mock_default`。
 
 ---
 

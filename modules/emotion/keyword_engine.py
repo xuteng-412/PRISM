@@ -22,6 +22,15 @@ _KEYWORD_GROUPS: Dict[str, list] = {
     "confusion": [r"迷茫", r"困惑", r"不知道", r"\bconfused\b", r"\blost\b"],
 }
 
+# -- 信息型问句模式（用于 intent=information 检测） --
+_INFORMATION_PATTERNS = [
+    r"什么是", r"是什么", r"什么意思", r"是什么意思",
+    r"怎么", r"如何", r"为什么", r"为啥",
+    r"怎样", r"怎么样", r"哪里", r"什么时候", r"哪个",
+    r"能不能", r"可以.*吗", r"有没有",
+]
+_INFORMATION_RE = re.compile("|".join(_INFORMATION_PATTERNS))
+
 # -- 强度计算关键词（加重级症状词） --
 _INTENSITY_KEYWORDS = [
     "焦虑", "紧张", "害怕", "难过", "伤心", "生气", "愤怒", "恐惧", "崩溃",
@@ -36,6 +45,18 @@ class KeywordEmotionEngine:
         self._keyword_groups: Dict[str, list] = _KEYWORD_GROUPS
         self._supported = _SUPPORTED_EMOTIONS
         self._intensity_keywords = _INTENSITY_KEYWORDS
+
+    def _detect_intent(self, text: str, has_emotion: bool) -> str:
+        """检测用户输入意图。
+
+        仅在无情绪信号时判断是否为信息型提问；
+        有情绪信号时保持 unknown，由 risk 驱动路由。
+        """
+        if has_emotion:
+            return "unknown"
+        if _INFORMATION_RE.search(text):
+            return "information"
+        return "unknown"
 
     def predict(self, text: str) -> TextEmotionResult:
         lowered = text.lower()
@@ -55,13 +76,14 @@ class KeywordEmotionEngine:
 
         primary = max(scores.items(), key=lambda item: item[1])[0]
         total_hits = sum(scores.values())
+        intent = self._detect_intent(text, total_hits > 0)
 
         if total_hits == 0:
             return TextEmotionResult(
                 primary_emotion="neutral",
                 confidence=1.0,
                 all_emotions={e: 0.0 for e in self._supported},
-                intent="unknown",
+                intent=intent,
                 hit_count=0,
                 model_name="text_keywords",
             )
@@ -78,7 +100,7 @@ class KeywordEmotionEngine:
             primary_emotion=primary,
             confidence=round(confidence, 4),
             all_emotions=all_emotions,
-            intent="unknown",
+            intent=intent,
             hit_count=round(total_hits),
             model_name="text_keywords",
         )

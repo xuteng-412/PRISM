@@ -38,22 +38,22 @@ Route = str  # "general" | "comfort" | "knowledge" | "crisis"
 
 # ── 路由逻辑（与 router_service.py 完全一致）─────────────────────
 
-def risk_to_route(risk: float, crisis_t: float, knowledge_t: float, general_t: float) -> Route:
+def risk_to_route(risk: float, crisis_t: float, comfort_t: float, knowledge_t: float) -> Route:
     if risk >= crisis_t:
         return "crisis"
+    if risk >= comfort_t:
+        return "comfort"
     if risk >= knowledge_t:
         return "knowledge"
-    if risk >= general_t:
-        return "comfort"
     return "general"
 
 
 def escalate_band(route: Route) -> Route:
     if route == "general":
-        return "comfort"
-    if route == "comfort":
         return "knowledge"
     if route == "knowledge":
+        return "comfort"
+    if route == "comfort":
         return "crisis"
     return route
 
@@ -93,8 +93,8 @@ def predict_route(
     route = risk_to_route(
         risk,
         float(thresholds["crisis_risk"]),
+        float(thresholds["comfort_risk"]),
         float(thresholds["knowledge_risk"]),
-        float(thresholds["general_risk"]),
     )
     if should_escalate_safety(sample["safety_level"], rules):
         route = escalate_band(route)
@@ -139,8 +139,8 @@ def build_search_space(args) -> Dict[str, List[float]]:
         "intensity_weight": parse_float_list(args.intensity_weight) if args.intensity_weight else [0.10, 0.15, 0.20, 0.25],
         "safety_weight": parse_float_list(args.safety_weight) if args.safety_weight else [0.10, 0.15, 0.20],
         "crisis_t": parse_float_list(args.crisis) if args.crisis else [0.70, 0.75, 0.80, 0.85],
-        "knowledge_t": parse_float_list(args.knowledge) if args.knowledge else [0.35, 0.40, 0.45, 0.50],
-        "general_t": parse_float_list(args.general) if args.general else [0.10, 0.15, 0.20],
+        "comfort_t": parse_float_list(args.comfort) if args.comfort else [0.35, 0.40, 0.45, 0.50],
+        "knowledge_t": parse_float_list(args.knowledge) if args.knowledge else [0.10, 0.15, 0.20],
     }
 
 
@@ -160,8 +160,8 @@ def main() -> None:
     parser.add_argument("--intensity-weight", type=str, dest="intensity_weight")
     parser.add_argument("--safety-weight", type=str, dest="safety_weight")
     parser.add_argument("--crisis", type=str, help="crisis 阈值列表，如 0.70,0.75,0.80")
-    parser.add_argument("--knowledge", type=str, help="knowledge 阈值列表，如 0.35,0.40,0.45")
-    parser.add_argument("--general", type=str, help="general 阈值列表，如 0.10,0.15,0.20")
+    parser.add_argument("--comfort", type=str, help="comfort 阈值列表，如 0.35,0.40,0.45")
+    parser.add_argument("--knowledge", type=str, help="knowledge 阈值列表，如 0.10,0.15,0.20")
     args = parser.parse_args()
 
     # 加载
@@ -225,10 +225,10 @@ def main() -> None:
         thresholds = dict(orig_thresholds)
         if "crisis_t" in keys:
             thresholds["crisis_risk"] = combo[keys.index("crisis_t")]
+        if "comfort_t" in keys:
+            thresholds["comfort_risk"] = combo[keys.index("comfort_t")]
         if "knowledge_t" in keys:
             thresholds["knowledge_risk"] = combo[keys.index("knowledge_t")]
-        if "general_t" in keys:
-            thresholds["general_risk"] = combo[keys.index("general_t")]
 
         acc, _ = evaluate(samples, risk_cfg, thresholds, rules)
 
@@ -251,7 +251,7 @@ def main() -> None:
         eb = rf["emotion_base"]
         print(f"\n  #{rank}  准确率: {acc:.1%}")
         print(f"  | threshold:  crisis={th.get('crisis_risk','?')}  "
-              f"knowledge={th.get('knowledge_risk','?')}  general={th.get('general_risk','?')}")
+              f"comfort={th.get('comfort_risk','?')}  knowledge={th.get('knowledge_risk','?')}")
         print(f"  | emotion_base: fear={eb['fear']}  anxiety={eb['anxiety']}  "
               f"anger={eb['anger']}  sadness={eb['sadness']}  stress={eb['stress']}")
         print(f"  | weights: intensity={rf.get('intensity_weight','?')}  "

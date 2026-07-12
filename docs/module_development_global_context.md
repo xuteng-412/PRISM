@@ -152,7 +152,7 @@
    - `reply` 面向用户，`strategy/meta` 面向系统与运营。
    - `emergency_triggered` 与路由结果一致，不允许漏标。
 5. 联调与测试：
-   - `comfort/knowledge/crisis` 三路由样例全覆盖。
+   - `general/knowledge/comfort/crisis` 四路由样例全覆盖。
    - 验证危机路径通知函数被触发（可通过 mock 断言）。
 
 ### 6.3 验收标准

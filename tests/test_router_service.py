@@ -32,6 +32,7 @@ def _make_req(
     safety_blocked: bool = False,
     matched_terms: list | None = None,
     mixed_signals: bool = False,
+    intent: str = "unknown",
 ) -> RouteRequest:
     """构造标准 RouteRequest，减少测试样板代码。"""
     return RouteRequest(
@@ -39,6 +40,7 @@ def _make_req(
             "primary_emotion": primary_emotion,
             "intensity": intensity,
             "risk": risk,
+            "intent": intent,
             "modality_notes": {
                 "mixed_signals": mixed_signals,
             },
@@ -72,7 +74,7 @@ class TestRulesLoading:
     def test_thresholds_reasonable(self):
         rules = json.loads(_RULES_PATH.read_text(encoding="utf-8"))
         t = rules["thresholds"]
-        assert 0.0 < t["general_risk"] < t["knowledge_risk"] < t["crisis_risk"] <= 1.0
+        assert 0.0 < t["knowledge_risk"] < t["comfort_risk"] < t["crisis_risk"] <= 1.0
 
     def test_all_eight_emotions_defined(self):
         rules = json.loads(_RULES_PATH.read_text(encoding="utf-8"))
@@ -90,11 +92,11 @@ class TestRiskBandRouting:
     def test_very_low_risk_routes_to_general(self, svc):
         assert svc.route(_make_req(risk=0.05)).route == "general"
 
-    def test_low_risk_routes_to_comfort(self, svc):
-        assert svc.route(_make_req(risk=0.2)).route == "comfort"
+    def test_low_risk_routes_to_knowledge(self, svc):
+        assert svc.route(_make_req(risk=0.2)).route == "knowledge"
 
-    def test_mid_risk_routes_to_knowledge(self, svc):
-        assert svc.route(_make_req(risk=0.5)).route == "knowledge"
+    def test_mid_risk_routes_to_comfort(self, svc):
+        assert svc.route(_make_req(risk=0.5)).route == "comfort"
 
     def test_high_risk_routes_to_crisis(self, svc):
         assert svc.route(_make_req(risk=0.8)).route == "crisis"
@@ -113,8 +115,8 @@ class TestThresholdBoundary:
     def test_risk_0_4_is_knowledge(self, svc):
         assert svc.route(_make_req(risk=0.4)).route == "knowledge"
 
-    def test_risk_0_15_is_comfort(self, svc):
-        assert svc.route(_make_req(risk=0.15)).route == "comfort"
+    def test_risk_0_15_is_knowledge(self, svc):
+        assert svc.route(_make_req(risk=0.15)).route == "knowledge"
 
     def test_risk_0_05_is_general(self, svc):
         assert svc.route(_make_req(risk=0.05)).route == "general"
@@ -127,15 +129,15 @@ class TestThresholdBoundary:
 class TestSafetyEscalation:
     """safety.level>=2 应将路由升一段。"""
 
-    def test_level_2_escalates_general_to_comfort(self, svc):
+    def test_level_2_escalates_general_to_knowledge(self, svc):
         result = svc.route(_make_req(risk=0.05, safety_level=2))
-        assert result.route == "comfort"
-
-    def test_level_2_escalates_comfort_to_knowledge(self, svc):
-        result = svc.route(_make_req(risk=0.2, safety_level=2))
         assert result.route == "knowledge"
 
-    def test_level_2_escalates_knowledge_to_crisis(self, svc):
+    def test_level_2_escalates_knowledge_to_comfort(self, svc):
+        result = svc.route(_make_req(risk=0.2, safety_level=2))
+        assert result.route == "comfort"
+
+    def test_level_2_escalates_comfort_to_crisis(self, svc):
         result = svc.route(_make_req(risk=0.5, safety_level=2))
         assert result.route == "crisis"
 
@@ -151,15 +153,16 @@ class TestSafetyEscalation:
 class TestEmotionBias:
     """情绪类型影响 meta 和 reason，但不跨段改变 route。"""
 
-    def test_anxiety_bias_in_knowledge_band(self, svc):
+    def test_anxiety_bias_in_comfort_band(self, svc):
         result = svc.route(_make_req(risk=0.5, primary_emotion="anxiety"))
-        assert result.route == "knowledge"
+        assert result.route == "comfort"
+        assert result.meta.get("emotion_bias_applied") is True
         assert "anxiety" in result.meta.get("emotion_bias", "")
 
-    def test_confusion_bias_in_knowledge_band(self, svc):
+    def test_confusion_bias_in_comfort_band(self, svc):
         result = svc.route(_make_req(risk=0.5, primary_emotion="confusion"))
-        assert result.route == "knowledge"
-        assert result.meta.get("emotion_bias_applied") is True
+        assert result.route == "comfort"
+        assert result.meta.get("emotion_bias_applied") is False
 
     def test_neutral_has_no_bias(self, svc):
         result = svc.route(_make_req(risk=0.5, primary_emotion="neutral"))
@@ -186,15 +189,54 @@ class TestAngerHighIntensityReversal:
 class TestCrossBandLock:
     """情绪偏向不能跨段改变 route 值。"""
 
-    def test_anger_in_comfort_band_stays_comfort(self, svc):
+    def test_anger_in_knowledge_band_stays_knowledge(self, svc):
         result = svc.route(_make_req(risk=0.2, primary_emotion="anger"))
-        assert result.route == "comfort"
-        assert result.meta.get("emotion_bias_applied") is False
-
-    def test_sadness_in_knowledge_band_stays_knowledge(self, svc):
-        result = svc.route(_make_req(risk=0.5, primary_emotion="sadness"))
         assert result.route == "knowledge"
-        assert result.meta.get("emotion_bias_applied") is False
+        assert result.meta.get("emotion_bias_applied") is True
+
+    def test_sadness_in_comfort_band_stays_comfort(self, svc):
+        result = svc.route(_make_req(risk=0.5, primary_emotion="sadness"))
+        assert result.route == "comfort"
+        assert result.meta.get("emotion_bias_applied") is True
+
+
+# ---------------------------------------------------------------------------
+# 意图覆盖 — information intent 提升 general → knowledge
+# ---------------------------------------------------------------------------
+
+class TestIntentOverride:
+    """纯信息提问（intent=information）应从 general 提升到 knowledge。"""
+
+    def test_information_intent_promotes_general_to_knowledge(self, svc):
+        result = svc.route(_make_req(risk=0.02, intent="information"))
+        assert result.route == "knowledge"
+        assert result.meta.get("intent_override") is True
+        assert "intent_override" in result.reason
+
+    def test_information_stays_knowledge(self, svc):
+        """已在 knowledge 段的不需要 override，但也标记 intent 信息。"""
+        result = svc.route(_make_req(risk=0.2, intent="information"))
+        assert result.route == "knowledge"
+        assert result.meta.get("intent_override") is False
+
+    def test_information_does_not_override_comfort(self, svc):
+        """有情绪时，即使 intent=information 也不降段 — risk 优先。"""
+        result = svc.route(_make_req(risk=0.6, intent="information"))
+        assert result.route == "comfort"
+        assert result.meta.get("intent_override") is False
+
+    def test_unknown_intent_no_override(self, svc):
+        """intent=unknown 不触发覆盖，保持 risk 路由结果。"""
+        result = svc.route(_make_req(risk=0.02, intent="unknown"))
+        assert result.route == "general"
+        assert result.meta.get("intent_override") is False
+
+    def test_intent_override_then_safety_escalation(self, svc):
+        """intent 覆盖后仍可被 safety 升段。"""
+        result = svc.route(_make_req(risk=0.02, intent="information", safety_level=2))
+        assert result.route == "comfort"  # general→knowledge→comfort
+        assert result.meta.get("intent_override") is True
+        assert result.meta.get("safety_escalated") is True
 
 
 # ---------------------------------------------------------------------------
@@ -228,12 +270,12 @@ class TestConfidence:
 class TestBiasSameDirection:
     """情绪偏向与段位方向一致时，confidence 不应被情绪修正扣分。"""
 
-    def test_confusion_in_knowledge_no_extra_penalty(self, svc):
-        result = svc.route(_make_req(risk=0.5, primary_emotion="confusion"))
+    def test_anxiety_in_comfort_no_extra_penalty(self, svc):
+        result = svc.route(_make_req(risk=0.6, primary_emotion="anxiety"))
         assert result.confidence > 0.9, f"期望高置信度，实际 {result.confidence}"
 
-    def test_anger_in_knowledge_no_extra_penalty(self, svc):
-        result = svc.route(_make_req(risk=0.5, primary_emotion="anger"))
+    def test_confusion_in_knowledge_no_extra_penalty(self, svc):
+        result = svc.route(_make_req(risk=0.2, primary_emotion="confusion"))
         assert result.confidence > 0.9, f"期望高置信度，实际 {result.confidence}"
 
 
@@ -251,7 +293,8 @@ class TestReasonFormat:
     def test_meta_contains_required_fields(self, svc):
         result = svc.route(_make_req(risk=0.5))
         meta = result.meta
-        for key in ("risk_level", "safety_escalated", "emotion_bias",
-                     "emotion_bias_applied", "boundary_distance",
-                     "mixed_signals", "llm_fallback_triggered", "llm_agreement"):
+        for key in ("risk_level", "safety_escalated", "intent_override",
+                     "intent", "emotion_bias", "emotion_bias_applied",
+                     "boundary_distance", "mixed_signals",
+                     "llm_fallback_triggered", "llm_agreement"):
             assert key in meta, f"meta 缺少字段: {key}"

@@ -1,6 +1,6 @@
 # 路由模块：分层规则引擎 + 情绪修正矩阵，LLM 仅做降级补充
 
-智能路由模块需要将每个请求分派到三种干预路径之一（comfort / knowledge / crisis）。我们决定采用分层规则引擎作为主决策机制，以 risk 为第一优先级、安全等级和情绪类型作为修正因子；LLM 仅作为低置信度时的可选降级补充，不参与主决策。
+智能路由模块需要将每个请求分派到四种干预路径之一（general / knowledge / comfort / crisis），按风险从低到高排列。我们决定采用分层规则引擎作为主决策机制，以 risk 为第一优先级、安全等级和情绪类型作为修正因子；LLM 仅作为低置信度时的可选降级补充，不参与主决策。
 
 ## 为什么
 
@@ -14,9 +14,10 @@
 ### 为什么分层而不是单一维度
 
 - risk 已经是 Emotion 模块综合了情绪类别、安全等级、多模态冲突后的聚合信号，适合做第一优先级。
-- 但相同 risk 值下，不同情绪类型需要不同干预策略：anger + 高强度不宜直接安抚，sadness 需要共情而非说教。
-- 安全过滤的 level=1（记录了敏感词但未触发短路）仍然是有意义的预警，应该在路由器中有所体现。
-- 因此 risk 定段位、safety 可升段、emotion 做段内微调的分层模型最契合项目需求。
+- 但 risk 无法区分"我今天心情还行，什么是利弊分析？"（信息提问）和普通的日常闲聊——两者 risk 都接近零，前者应走 knowledge 科普路线，后者走 general 闲聊。因此引入 intent 覆盖层。
+- 相同 risk 值下，不同情绪类型需要不同干预策略：anger + 高强度不宜直接安抚，sadness 需要共情而非说教。
+- 安全过滤的 level >= 2 是危险信号，应在路由器中触发升段。
+- 因此 risk 定段位、intent 覆盖纯信息提问、safety 可升段、emotion 做段内微调的分层模型最契合项目需求。
 
 ### 为什么无状态
 
@@ -29,18 +30,24 @@
 ```
 第一优先：risk（0~1）
   ├─ risk >= 0.7  → 高危段（crisis）
-  ├─ risk >= 0.4  → 中危段（knowledge）
-  └─ risk <  0.4  → 低位段（comfort）
+  ├─ risk >= 0.5  → 中危段（comfort）     ← 中高风险先安抚
+  ├─ risk >= 0.1  → 低位段（knowledge）   ← 低风险给知识科普
+  └─ risk <  0.1  → 底段（general）       ← 无风险闲聊
 
-第二修正：safety.level
-  └─ level = 1    → 升一段（comfort→knowledge，knowledge→crisis）
-                     注：level >= 2 已被安全短路跳过，不会到达 Router
+第二修正：intent（意图覆盖）
+  └─ general + intent=information → knowledge
+     纯信息提问（如"什么是利弊分析"）不走闲聊，走知识科普路线
+     仅在 risk 为 general 段且无情绪信号时生效
 
-第三修正：primary_emotion + intensity
+第三修正：safety.level
+  └─ level >= 2   → 升一段（general→knowledge，knowledge→comfort，comfort→crisis）
+                     注：level >= 2 触发安全短路，不经过 Router 的 risk 判定阶段
+
+第四修正：primary_emotion + intensity
   └─ 同段位内，情绪偏向影响 reason 标签和 confidence，不跨段改变 route
 ```
 
-**段位否决原则**：risk 决定的段位具有最终否决权。情绪偏向不能将 comfort 段升为 knowledge，也不能将 knowledge 段降为 comfort。情绪偏向仅在段位方向一致时取消防信度惩罚。
+**段位否决原则**：risk 决定的段位具有最终否决权。情绪偏向不能将 knowledge 段升为 comfort，也不能将 comfort 段降为 knowledge。意图覆盖仅在 risk 最低段（general）时生效，不跨段。情绪偏向仅在段位方向一致时取消防信度惩罚。
 
 ## 情绪修正矩阵
 

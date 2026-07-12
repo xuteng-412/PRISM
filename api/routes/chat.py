@@ -148,8 +148,12 @@ async def chat_stream(request: ChatRequest, user_id: str = Depends(get_current_u
                 "session_id": session_id,
                 "safety_alert": safety_alert,
                 "emotion_analysis": pre_state["emotion"],
+                "route": pre_state["route"],
             }
             yield f"data: {json.dumps(meta, ensure_ascii=False)}\n\n"
+
+            # status 事件：告知前端进入"思考/检索"阶段，避免长时间无反馈
+            yield f"data: {json.dumps({'type': 'status', 'phase': 'thinking'}, ensure_ascii=False)}\n\n"
 
             try:
                 async for token in svc.intervention.astream_intervene(intervention_req):

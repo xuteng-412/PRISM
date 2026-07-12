@@ -268,17 +268,16 @@ function onConsentAgree() {
     localStorage.setItem(CONSENT_KEY, 'true');
     hideConsentModal();
 
-    // 已登录则同步到后端
+    // 已登录则同步到后端 + 刷新用户信息
     if (isLoggedIn()) {
         fetch(`${API_BASE}/auth/consent`, {
             method: 'POST',
             headers: { ...authHeaders(), 'Content-Type': 'application/json' },
             body: JSON.stringify({ version: '1.0' })
         }).catch(() => {});
-    }
-
-    // 同意后进入登录/注册
-    if (!isLoggedIn()) {
+        fetchUserInfo();
+    } else {
+        // 未登录 → 显示登录/注册
         authOverlay.classList.remove('hidden');
     }
 }
@@ -438,7 +437,8 @@ document.addEventListener('DOMContentLoaded', () => {
         authOverlay.classList.add('hidden');
         fetchUserInfo();
     } else if (!consented) {
-        // 未同意 → 先展示知情同意
+        // 未同意 → 先展示知情同意，隐藏登录
+        authOverlay.classList.add('hidden');
         showConsentModal();
     } else {
         // 已同意但未登录 → 展示登录
@@ -531,6 +531,19 @@ function updateSessionStatus() {
 // ============================================================
 // 工具函数
 // ============================================================
+/** 创建 SVG 头像（替代 emoji） */
+function createAvatar(isUser) {
+    const div = document.createElement('div');
+    if (isUser) {
+        // 柔和人物剪影 — 圆润、友好
+        div.innerHTML = '<svg class="svg-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4.5 21.5a7.5 7.5 0 0 1 15 0"/></svg>';
+    } else {
+        // 心形 — 传达关怀、共情、温暖
+        div.innerHTML = '<svg class="svg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 13.6c1.5-1.3 3-2.9 3-5.3a5.5 5.5 0 0 0-9.8-3.6L12 7l-2-2.3A5.5 5.5 0 0 0 .2 8.3c0 2.4 1.5 4 3 5.3l7 7a1.4 1.4 0 0 0 1.8 0l7-7Z"/></svg>';
+    }
+    return div;
+}
+
 function htmlEscape(text) {
     const div = document.createElement('div');
     div.textContent = text;
@@ -599,9 +612,8 @@ function addMessage(content, isUser, audioBase64 = null) {
     const messageDiv = document.createElement('div');
     messageDiv.className = `message ${isUser ? 'user' : 'ai'}`;
 
-    const avatar = document.createElement('div');
+    const avatar = createAvatar(isUser);
     avatar.className = 'message-avatar';
-    avatar.textContent = isUser ? '👤' : '🤖';
 
     const messageContent = document.createElement('div');
     messageContent.className = 'message-content';
@@ -642,7 +654,7 @@ function showError(content) {
 // ============================================================
 // 流式消息 DOM 辅助
 // ============================================================
-/** 创建空 AI 气泡，带 .streaming class，显示闪烁光标 */
+/** 创建 AI 气泡，内容区先显示三点缓冲动画 + 思考文案，待首 token 到达后自动替换为文本 */
 function createStreamingMessageBubble() {
     const welcomeMsg = chatMessages.querySelector('.welcome-message');
     if (welcomeMsg) welcomeMsg.remove();
@@ -650,12 +662,29 @@ function createStreamingMessageBubble() {
     const messageDiv = document.createElement('div');
     messageDiv.className = 'message ai streaming';
 
-    const avatar = document.createElement('div');
+    const avatar = createAvatar(false);
     avatar.className = 'message-avatar';
-    avatar.textContent = '🤖';
 
     const content = document.createElement('div');
     content.className = 'message-content';
+
+    // 思考状态行：三点动效 + 文案（类似豆包/DeepSeek）
+    const thinkingRow = document.createElement('div');
+    thinkingRow.className = 'streaming-thinking-row';
+
+    const dots = document.createElement('div');
+    dots.className = 'streaming-dots';
+    for (let i = 0; i < 3; i++) {
+        dots.appendChild(document.createElement('span'));
+    }
+    thinkingRow.appendChild(dots);
+
+    const thinkingLabel = document.createElement('span');
+    thinkingLabel.className = 'streaming-thinking-label';
+    thinkingLabel.textContent = '正在分析...';
+    thinkingRow.appendChild(thinkingLabel);
+
+    content.appendChild(thinkingRow);
 
     const timeDiv = document.createElement('div');
     timeDiv.className = 'message-time';
@@ -668,6 +697,14 @@ function createStreamingMessageBubble() {
     messageDiv.appendChild(content);
     chatMessages.appendChild(messageDiv);
     return messageDiv;
+}
+
+/** 更新流式气泡中的思考文案 */
+function updateThinkingLabel(messageDiv, text) {
+    const label = messageDiv.querySelector('.streaming-thinking-label');
+    if (label) {
+        label.textContent = text;
+    }
 }
 
 /** 更新流式气泡文字，保留时间戳 */
@@ -725,10 +762,16 @@ async function sendMessageStream(messageOverride) {
     }
 
     setLoading(true);
-    showTyping();
+
+    // 提前创建 AI 气泡（含三点动效），让同一个 DOM 元素从"思考"平滑过渡到"输出"
+    // 避免 typing-indicator → 气泡的 DOM 切换造成的空白断档
+    const streamMessageDiv = createStreamingMessageBubble();
+
+    // 强制浏览器绘制一次，确保 streaming 气泡（含三点动效）已渲染到屏幕
+    // 避免 authFetch 的微任务阻塞首次 paint，造成"卡住"的观感
+    await new Promise(r => requestAnimationFrame(r));
 
     STATE.streamAbortController = new AbortController();
-    let streamMessageDiv = null;
     let fullText = '';
     let meta = null;
 
@@ -749,9 +792,6 @@ async function sendMessageStream(messageOverride) {
             const err = await response.json().catch(() => ({}));
             throw new Error(err.detail || `HTTP ${response.status}`);
         }
-
-        hideTyping();
-        streamMessageDiv = createStreamingMessageBubble();
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -778,6 +818,15 @@ async function sendMessageStream(messageOverride) {
                             updateSessionStatus();
                             if (event.emotion_analysis) {
                                 updateEmotionPanel(event.emotion_analysis);
+                            }
+                            break;
+
+                        case 'status':
+                            // 后端状态更新：思考 → 检索 → 生成
+                            if (event.phase === 'thinking') {
+                                updateThinkingLabel(streamMessageDiv, '正在思考...');
+                            } else if (event.phase === 'searching') {
+                                updateThinkingLabel(streamMessageDiv, '正在检索知识库...');
                             }
                             break;
 
@@ -818,18 +867,19 @@ async function sendMessageStream(messageOverride) {
         }
 
     } catch (error) {
-        if (streamMessageDiv && fullText) {
-            streamMessageDiv.classList.remove('streaming');
+        streamMessageDiv.classList.remove('streaming');
+        if (fullText) {
+            // 已有部分文本，保留内容
         } else {
-            hideTyping();
+            // 尚未收到文本 — 在气泡内展示错误
             if (error.name === 'AbortError') {
-                showError('请求已取消。');
+                updateStreamingMessage(streamMessageDiv, '请求已取消。');
             } else {
                 const status = error.message.startsWith('HTTP ')
                     ? parseInt(error.message.slice(5), 10)
                     : 0;
                 console.error('Chat stream error:', error);
-                showError(getErrorMessage(status));
+                updateStreamingMessage(streamMessageDiv, getErrorMessage(status));
             }
         }
     } finally {
@@ -1236,6 +1286,8 @@ function toggleDarkMode() {
 function updateThemeToggleIcon() {
     const btn = document.getElementById('theme-toggle');
     if (btn) {
-        btn.textContent = document.body.classList.contains('dark') ? '☀️' : '🌙';
+        btn.innerHTML = document.body.classList.contains('dark')
+            ? '<svg class="svg-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>'
+            : '<svg class="svg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
     }
 }
