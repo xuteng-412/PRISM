@@ -11,6 +11,8 @@ from core.rag.query_classifier import QueryClassifier, QueryClassification
 
 if TYPE_CHECKING:
     from core.rag.external_retriever import ExternalRetriever
+    from core.rag.hyde import HyDEHypothesisGenerator
+    from core.rag.reranker import Reranker
 
 logger = logging.getLogger(__name__)
 
@@ -30,18 +32,22 @@ class HybridRetriever:
         classifier: Optional[QueryClassifier] = None,
         source_weights: Optional[Dict[str, float]] = None,
         external_retriever: Optional["ExternalRetriever"] = None,
+        hyde_generator: Optional["HyDEHypothesisGenerator"] = None,
+        reranker: Optional["Reranker"] = None,
     ):
         self._chroma = chroma_store
         self._bm25 = bm25_index
         self._classifier = classifier
         self._source_weights = source_weights or {}
         self._external = external_retriever
+        self._hyde = hyde_generator
+        self._reranker = reranker
 
     # ── 公开 API ──────────────────────────────────────────────
 
-    def retrieve(self, query: str, top_k: int = 3) -> List[str]:
+    def retrieve(self, query: str, top_k: int = 3, use_reranker: bool = True) -> List[str]:
         """主检索入口，返回文本片段列表"""
-        combined = self.retrieve_with_ids(query, top_k=top_k)
+        combined = self.retrieve_with_ids(query, top_k=top_k, use_reranker=use_reranker)
         results = [item["text"] for item in combined]
 
         # 外部 API fallback（知识库未覆盖内容 → Tavily 实时搜索）
@@ -57,8 +63,19 @@ class HybridRetriever:
 
         return results
 
-    def retrieve_with_ids(self, query: str, top_k: int = 3) -> List[dict]:
+    def retrieve_with_ids(
+        self, query: str, top_k: int = 3, use_reranker: bool = True,
+    ) -> List[dict]:
         """检索入口，返回带 doc ID 的结构化结果。用于评估。
+
+        当 use_reranker=True 且 Reranker 已配置时：
+        1. 从 dense+BM25 各取 15 篇 → RRF 融合到 15 篇粗筛
+        2. 交叉编码器重排 15 → top_k 精筛
+
+        Args:
+            query: 用户查询
+            top_k: 最终返回文档数
+            use_reranker: 是否启用重排（需要 self._reranker 已配置）
 
         Returns:
             [{"id": "doc_xxx", "text": "...", "score": 0.85}, ...]
@@ -66,14 +83,24 @@ class HybridRetriever:
         if not query.strip():
             return []
 
-        # 双路检索（无分类器过滤）
+        rerank_enabled = use_reranker and self._reranker is not None
+        pool_multiplier = 5 if rerank_enabled else 3
+
+        # 双路粗筛（Reranker 启用时用更大的候选池）
         dense_docs = self._search_chroma(
-            query, top_k=top_k * 3, chroma_filter={})
+            query, top_k=top_k * pool_multiplier, chroma_filter={})
         bm25_docs = self._search_bm25(
-            query, top_k=top_k * 3, bm25_filter={})
+            query, top_k=top_k * pool_multiplier, bm25_filter={})
 
         # RRF 融合
-        return self._rrf_fuse(dense_docs, bm25_docs, top_k=top_k)
+        fused_top = max(top_k * pool_multiplier, 15) if rerank_enabled else top_k
+        fused = self._rrf_fuse(dense_docs, bm25_docs, top_k=fused_top)
+
+        # 交叉编码器精排
+        if rerank_enabled:
+            fused = self._reranker.rerank(query, fused, top_k=top_k)
+
+        return fused
 
     def retrieve_dense_only(self, query: str, top_k: int = 3) -> List[dict]:
         """Chroma-only 检索，无分类器过滤、无融合。消融实验用。
@@ -94,6 +121,38 @@ class HybridRetriever:
         if not query.strip():
             return []
         return self._search_bm25(query, top_k=top_k, bm25_filter={})
+
+    def retrieve_with_hyde(self, query: str, top_k: int = 3) -> List[dict]:
+        """四路 RRF 融合检索：原 query dense + sparse + HyDE dense → RRF → top-k。
+
+        与 retrieve_with_ids 的区别：
+        多一路 HyDE 假设文档 → Chroma dense 检索，弥补短查询与长文档的语义鸿沟。
+
+        Returns:
+            [{"id": "doc_xxx", "text": "...", "score": 0.85}, ...]
+        """
+        if not query.strip():
+            return []
+
+        if self._hyde is None:
+            # 没有 HyDE 生成器 → 退化为普通三路
+            logger.debug("HyDE generator not configured, falling back to standard retrieval")
+            return self.retrieve_with_ids(query, top_k=top_k)
+
+        # 原 query 双路
+        dense_docs = self._search_chroma(query, top_k=top_k * 3, chroma_filter={})
+        bm25_docs = self._search_bm25(query, top_k=top_k * 3, bm25_filter={})
+
+        # HyDE 假设文档 → Chroma dense
+        try:
+            hypothesis = self._hyde.generate(query)
+            hyde_dense = self._search_chroma(hypothesis, top_k=top_k * 3, chroma_filter={})
+        except Exception:
+            logger.warning("HyDE 假设文档生成失败，跳过 HyDE 路", exc_info=True)
+            hyde_dense = []
+
+        # 四路 RRF 融合
+        return self._rrf_fuse_multi([dense_docs, bm25_docs, hyde_dense], top_k=top_k)
 
     # ── 内部分类与过滤 ──────────────────────────────────────
 
@@ -183,40 +242,44 @@ class HybridRetriever:
 
     # ── 融合 ──────────────────────────────────────────────────
 
+    def _rrf_fuse_multi(
+        self,
+        doc_lists: List[List[dict]],
+        top_k: int = 3,
+    ) -> List[dict]:
+        """通用多路 RRF 融合。
+
+        对每路文档列表分别按排名贡献 RRF 分数，合并排序。
+
+        Args:
+            doc_lists: 多路检索结果列表，每路为 [{"id":..., "text":..., "score":...}, ...]
+            top_k: 返回数量
+
+        Returns:
+            融合后的 top-k 文档
+        """
+        scores: Dict[str, dict] = {}
+
+        for doc_list in doc_lists:
+            for rank, doc in enumerate(doc_list, start=1):
+                doc_id = doc["id"]
+                rrf = 1.0 / (RRF_K + rank)
+                if doc_id in scores:
+                    scores[doc_id]["rrf_score"] += rrf
+                else:
+                    scores[doc_id] = {"text": doc["text"], "rrf_score": rrf}
+
+        ranked = sorted(scores.items(), key=lambda x: x[1]["rrf_score"], reverse=True)
+        return [
+            {"id": doc_id, "text": info["text"], "score": info["rrf_score"]}
+            for doc_id, info in ranked[:top_k]
+        ]
+
     def _rrf_fuse(
         self,
         dense_docs: List[dict],
         bm25_docs: List[dict],
         top_k: int = 3,
     ) -> List[dict]:
-        """RRF (Reciprocal Rank Fusion) 融合两路排名
-
-        对每条文档，RRF 分数 = SUM(1 / (k + rank_i))
-        rank_i 是文档在各路中的排名，k 是平滑参数
-        """
-        scores: Dict[str, dict] = {}  # doc_id → {text, rrf_score}
-
-        # 稠密路贡献
-        for rank, doc in enumerate(dense_docs, start=1):
-            doc_id = doc["id"]
-            rrf = 1.0 / (RRF_K + rank)
-            if doc_id in scores:
-                scores[doc_id]["rrf_score"] += rrf
-            else:
-                scores[doc_id] = {"text": doc["text"], "rrf_score": rrf}
-
-        # BM25 路贡献
-        for rank, doc in enumerate(bm25_docs, start=1):
-            doc_id = doc["id"]
-            rrf = 1.0 / (RRF_K + rank)
-            if doc_id in scores:
-                scores[doc_id]["rrf_score"] += rrf
-            else:
-                scores[doc_id] = {"text": doc["text"], "rrf_score": rrf}
-
-        # 按 RRF 分数降序
-        ranked = sorted(scores.items(), key=lambda x: x[1]["rrf_score"], reverse=True)
-        return [
-            {"id": doc_id, "text": info["text"], "score": info["rrf_score"]}
-            for doc_id, info in ranked[:top_k]
-        ]
+        """RRF (Reciprocal Rank Fusion) 融合两路排名。委托给 _rrf_fuse_multi。"""
+        return self._rrf_fuse_multi([dense_docs, bm25_docs], top_k=top_k)

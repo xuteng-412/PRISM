@@ -42,6 +42,7 @@ class SessionMetadata(BaseModel):
     message_count: int = 0
     emotion_history: List[Dict[str, Any]] = Field(default_factory=list)
     key_topics: List[str] = Field(default_factory=list)
+    summary: str = ""
     scale_state: Optional[Dict[str, Any]] = None
     scale_history: List[Dict[str, Any]] = Field(default_factory=list)
 
@@ -123,6 +124,7 @@ class TherapySessionMemory:
                     user_id=meta.get("user_id"),
                     message_count=meta.get("message_count", 0),
                     key_topics=meta.get("key_topics", []),
+                    summary=meta.get("summary", ""),
                     scale_state=meta.get("scale_state"),
                     scale_history=meta.get("scale_history", []),
                 )
@@ -157,6 +159,7 @@ class TherapySessionMemory:
                     last_active=session_data["last_active"],
                     message_count=session_data["message_count"],
                     key_topics=session_data.get("key_topics", []),
+                    summary=session_data.get("summary", ""),
                     scale_state=session_data.get("scale_state"),
                     scale_history=session_data.get("scale_history", []),
                 )
@@ -206,6 +209,7 @@ class TherapySessionMemory:
                     "user_id": self.metadata.user_id,
                     "message_count": self.metadata.message_count,
                     "key_topics": self.metadata.key_topics,
+                    "summary": self.metadata.summary,
                     "scale_state": self.metadata.scale_state,
                     "scale_history": self.metadata.scale_history,
                     "last_active": self.metadata.last_active.isoformat(),
@@ -243,6 +247,7 @@ class TherapySessionMemory:
                     "user_id": self.metadata.user_id,
                     "message_count": self.metadata.message_count,
                     "key_topics": self.metadata.key_topics,
+                    "summary": self.metadata.summary,
                     "scale_state": self.metadata.scale_state,
                     "scale_history": self.metadata.scale_history,
                 },
@@ -272,6 +277,7 @@ class TherapySessionMemory:
                     "user_id": self.metadata.user_id,
                     "message_count": self.metadata.message_count,
                     "key_topics": self.metadata.key_topics,
+                    "summary": self.metadata.summary,
                     "scale_state": self.metadata.scale_state,
                     "scale_history": self.metadata.scale_history,
                 },
@@ -282,6 +288,7 @@ class TherapySessionMemory:
                     "user_id": self.metadata.user_id,
                     "message_count": self.metadata.message_count,
                     "key_topics": self.metadata.key_topics,
+                    "summary": self.metadata.summary,
                     "scale_state": self.metadata.scale_state,
                     "scale_history": self.metadata.scale_history,
                     "last_active": self.metadata.last_active.isoformat(),
@@ -438,6 +445,42 @@ class TherapySessionMemory:
         if topic not in self.metadata.key_topics:
             self.metadata.key_topics.append(topic)
             self._save_to_database()
+
+    # ── 对话摘要（用于长对话压缩） ──────────────────────────────
+
+    def get_summary(self) -> str:
+        """获取已存储的对话摘要。"""
+        return self.metadata.summary or ""
+
+    def save_summary(self, text: str) -> None:
+        """保存对话摘要到 metadata 并持久化。"""
+        self.metadata.summary = text
+        self._save_to_database()
+
+    def get_all_messages(self) -> List[dict]:
+        """获取全部消息（不截断），用于摘要压缩。
+
+        直接从 MySQL 读取完整消息历史（绕过 Redis 和 max_history_turns 限制）。
+        """
+        if not self.use_database:
+            msgs = getattr(self, "_messages", [])
+            return [
+                {"role": "user" if isinstance(m, HumanMessage) else "assistant",
+                 "content": m.content}
+                for m in msgs
+            ]
+
+        try:
+            from core.memory.db_storage import DatabaseStorage
+            messages = DatabaseStorage.get_messages(self.session_id)
+            return [
+                {"role": "user" if isinstance(m, HumanMessage) else "assistant",
+                 "content": m.content}
+                for m in messages
+            ]
+        except Exception:
+            logger.warning("get_all_messages DB 读取失败", exc_info=True)
+            return []
 
     def get_context_summary(self) -> str:
         """获取上下文摘要。"""

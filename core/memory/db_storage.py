@@ -87,6 +87,8 @@ class DatabaseStorage:
                     existing.scale_state = json.dumps(metadata["scale_state"], ensure_ascii=False)
                 if metadata.get("scale_history"):
                     existing.scale_history = json.dumps(metadata["scale_history"], ensure_ascii=False)
+                if metadata.get("summary") is not None:
+                    existing.summary = metadata["summary"]
                 if metadata.get("user_id"):
                     existing.user_id = metadata["user_id"]
             else:
@@ -98,6 +100,7 @@ class DatabaseStorage:
                     key_topics=json.dumps(metadata.get("key_topics", []), ensure_ascii=False),
                     scale_state=json.dumps(metadata.get("scale_state"), ensure_ascii=False) if metadata.get("scale_state") else None,
                     scale_history=json.dumps(metadata.get("scale_history", []), ensure_ascii=False),
+                    summary=metadata.get("summary", ""),
                     created_at=datetime.now(),
                     last_active=datetime.now()
                 )
@@ -131,6 +134,7 @@ class DatabaseStorage:
                 "key_topics": json.loads(session.key_topics) if session.key_topics else [],
                 "scale_state": json.loads(session.scale_state) if session.scale_state else None,
                 "scale_history": json.loads(session.scale_history) if session.scale_history else [],
+                "summary": session.summary or "",
                 "created_at": session.created_at,
                 "last_active": session.last_active
             }

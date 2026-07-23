@@ -29,6 +29,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
 _DEFAULT_SOURCES = _PROJECT_ROOT / "data" / "knowledge" / "sources.json"
 _CHROMA_PERSIST_DIR = _PROJECT_ROOT / "data" / "knowledge" / "chroma_index"
 
@@ -96,15 +97,45 @@ class EvalResult:
         )
 
 
-class RetrievalEvaluator:
-    """检索评估器：构建检索器，运行 6 组实验，计算指标。"""
+QUERY_REWRITE_EVAL_PROMPT = """你是一个检索查询优化助手。用户正在向心理健康知识库提问，但其表达可能口语化或模糊。
+请将以下查询改写为更适合知识库检索的形式。
 
-    def __init__(self, bm25, chroma, classifier, source_weights=None):
+## 要求
+1. 将口语化表达转换为更精确的检索查询
+2. 补充隐含的心理学关键词（如将"睡不着"扩展为"失眠 睡眠障碍 入睡困难"）
+3. 仅输出优化后的查询文本（纯中文关键词或简短句子），不要加前缀、解释或换行
+4. 控制在 80 字以内
+
+## 用户查询
+{query}"""
+
+
+def _rewrite_query_standalone(llm, query: str) -> str:
+    """LLM 改写单个查询（无对话上下文版本，用于评估）。"""
+    from langchain_core.messages import SystemMessage, HumanMessage
+    messages = [
+        SystemMessage(content=QUERY_REWRITE_EVAL_PROMPT.format(query=query)),
+        HumanMessage(content="请改写查询"),
+    ]
+    response = llm.invoke(messages)
+    content = response.content if hasattr(response, "content") else str(response)
+    return content.strip()
+
+
+class RetrievalEvaluator:
+    """检索评估器：构建检索器，运行 6 组实验 + HyDE/Reranker/QueryRewrite 优化组。"""
+
+    def __init__(self, bm25, chroma, classifier, source_weights=None,
+                 hyde_generator=None, reranker=None, llm=None):
         self._bm25 = bm25
         self._chroma = chroma
         self._classifier = classifier
         self._hybrid = None  # lazy
         self._source_weights = source_weights or {}
+        self._hyde_gen = hyde_generator
+        self._reranker = reranker
+        self._llm = llm
+        self._rewrite_cache: Dict[str, str] = {}
 
     def _get_hybrid(self):
         if self._hybrid is None:
@@ -115,6 +146,7 @@ class RetrievalEvaluator:
                 classifier=self._classifier,
                 source_weights=self._source_weights,
                 external_retriever=None,  # 评估时不触发外部 API
+                hyde_generator=self._hyde_gen,
             )
         return self._hybrid
 
@@ -165,52 +197,128 @@ class RetrievalEvaluator:
 
         return result
 
-    def evaluate_all(self, test_cases: List[dict]) -> Dict[str, EvalResult]:
-        """运行全部 6 组对照实验。"""
+    def evaluate_all(self, test_cases: List[dict],
+                     groups: Optional[List[str]] = None) -> Dict[str, EvalResult]:
+        """运行对照实验。
+
+        Args:
+            test_cases: 测试用例列表
+            groups: 指定要跑的组名列表，None 表示全跑
+        """
         hybrid = self._get_hybrid()
-        from core.rag.query_classifier import QueryClassification
 
         results = {}
 
-        # --- 组 1: dense_bare (Chroma-only, 无分类器) ---
-        logger.info("组 1/6: dense_bare")
-        results["dense_bare"] = self._run_group(
-            test_cases, hybrid.retrieve_dense_only, "dense_bare")
+        _ALL_GROUPS = {
+            "dense_bare": lambda: results.update({"dense_bare":
+                self._run_group(test_cases, hybrid.retrieve_dense_only, "dense_bare")}),
+            "sparse_bare": lambda: results.update({"sparse_bare":
+                self._run_group(test_cases, hybrid.retrieve_sparse_only, "sparse_bare")}),
+            "dense_full": lambda: results.update({"dense_full":
+                self._run_group(test_cases,
+                    lambda q, k: self._search_chroma_with_classifier(hybrid, q, k),
+                    "dense_full")}),
+            "sparse_full": lambda: results.update({"sparse_full":
+                self._run_group(test_cases,
+                    lambda q, k: self._search_bm25_with_classifier(hybrid, q, k),
+                    "sparse_full")}),
+            "hybrid_bare": lambda: results.update({"hybrid_bare":
+                self._run_group(test_cases,
+                    lambda q, k: self._retrieve_hybrid_bare(hybrid, q, k),
+                    "hybrid_bare")}),
+            "hybrid_full": lambda: results.update({"hybrid_full":
+                self._run_group(test_cases,
+                    lambda q, k: self._retrieve_hybrid_full(hybrid, q, k),
+                    "hybrid_full")}),
+            "hyde": lambda: self._run_hyde_group(test_cases, hybrid, results),
+            "reranker": lambda: self._run_reranker_group(test_cases, hybrid, results),
+            "hyde_reranker": lambda: self._run_hyde_reranker_group(test_cases, hybrid, results),
+            "query_rewrite": lambda: self._run_query_rewrite_group(test_cases, hybrid, results),
+            "query_rewrite_reranker": lambda: self._run_query_rewrite_reranker_group(test_cases, hybrid, results),
+        }
 
-        # --- 组 2: sparse_bare (BM25-only, 无分类器) ---
-        logger.info("组 2/6: sparse_bare")
-        results["sparse_bare"] = self._run_group(
-            test_cases, hybrid.retrieve_sparse_only, "sparse_bare")
+        run_groups = groups if groups is not None else list(_ALL_GROUPS.keys())
 
-        # --- 组 3: dense_full (Chroma + classifier) ---
-        logger.info("组 3/6: dense_full")
-        results["dense_full"] = self._run_group(
-            test_cases,
-            lambda q, k: self._search_chroma_with_classifier(hybrid, q, k),
-            "dense_full")
-
-        # --- 组 4: sparse_full (BM25 + classifier) ---
-        logger.info("组 4/6: sparse_full")
-        results["sparse_full"] = self._run_group(
-            test_cases,
-            lambda q, k: self._search_bm25_with_classifier(hybrid, q, k),
-            "sparse_full")
-
-        # --- 组 5: hybrid_bare (RRF, 无分类器 --- 用 FakeLLM "all"/[]) ---
-        logger.info("组 5/6: hybrid_bare")
-        results["hybrid_bare"] = self._run_group(
-            test_cases,
-            lambda q, k: self._retrieve_hybrid_bare(hybrid, q, k),
-            "hybrid_bare")
-
-        # --- 组 6: hybrid_full (完整管线，含分类器) ---
-        logger.info("组 6/6: hybrid_full")
-        results["hybrid_full"] = self._run_group(
-            test_cases,
-            lambda q, k: self._retrieve_hybrid_full(hybrid, q, k),
-            "hybrid_full")
+        for name in run_groups:
+            if name in _ALL_GROUPS:
+                logger.info("运行评估组: %s", name)
+                _ALL_GROUPS[name]()
 
         return results
+
+    def _run_hyde_group(self, test_cases, hybrid, results):
+        if self._hyde_gen is not None:
+            results["hyde"] = self._run_group(
+                test_cases,
+                lambda q, k: hybrid.retrieve_with_hyde(q, top_k=k),
+                "hyde")
+
+    def _run_reranker_group(self, test_cases, hybrid, results):
+        if self._reranker is not None:
+            N = 15
+            results["reranker"] = self._run_group(
+                test_cases,
+                lambda q, k: self._reranker.rerank(
+                    q, self._retrieve_hybrid_bare(hybrid, q, N), top_k=k),
+                "reranker")
+
+    def _run_hyde_reranker_group(self, test_cases, hybrid, results):
+        if self._hyde_gen is not None and self._reranker is not None:
+            N = 15
+            results["hyde_reranker"] = self._run_group(
+                test_cases,
+                lambda q, k: self._reranker.rerank(
+                    q, hybrid.retrieve_with_hyde(q, top_k=N), top_k=k),
+                "hyde_reranker")
+
+    def _ensure_rewrite_cache(self, test_cases):
+        """批量改写 query，结果缓存到 self._rewrite_cache（只执行一次）。"""
+        if self._rewrite_cache or self._llm is None:
+            return
+
+        for i, case in enumerate(test_cases):
+            query = case["query"]
+            if query in self._rewrite_cache:
+                continue
+            try:
+                rewritten = _rewrite_query_standalone(self._llm, query)
+                self._rewrite_cache[query] = rewritten if rewritten else query
+            except Exception:
+                logger.warning("改写失败: %.50s", query, exc_info=True)
+                self._rewrite_cache[query] = query
+            if (i + 1) % 20 == 0:
+                logger.info("查询改写进度: %d/%d", i + 1, len(test_cases))
+
+        logger.info("查询改写完成: %d unique queries → %d rewritten",
+                    len(self._rewrite_cache), len(self._rewrite_cache))
+
+    def _run_query_rewrite_group(self, test_cases, hybrid, results):
+        """LLM 查询改写 → hybrid_bare 检索。"""
+        if self._llm is None:
+            return
+        self._ensure_rewrite_cache(test_cases)
+
+        def retrieve_with_rewrite(q, k):
+            rw = self._rewrite_cache.get(q, q)
+            return self._retrieve_hybrid_bare(hybrid, rw, k)
+
+        results["query_rewrite"] = self._run_group(
+            test_cases, retrieve_with_rewrite, "query_rewrite")
+
+    def _run_query_rewrite_reranker_group(self, test_cases, hybrid, results):
+        """LLM 查询改写 + Reranker 精排叠加。"""
+        if self._llm is None or self._reranker is None:
+            return
+        self._ensure_rewrite_cache(test_cases)
+        N = 15
+
+        def retrieve_rewrite_rerank(q, k):
+            rw = self._rewrite_cache.get(q, q)
+            candidates = self._retrieve_hybrid_bare(hybrid, rw, N)
+            return self._reranker.rerank(rw, candidates, top_k=k)
+
+        results["query_rewrite_reranker"] = self._run_group(
+            test_cases, retrieve_rewrite_rerank, "query_rewrite_reranker")
 
     # -- 内置 helper：带分类器过滤的单路检索 --
 
@@ -301,7 +409,7 @@ def run_judge_eval(args):
         sys.exit(1)
 
     llm = _make_fake_llm() if args.dry_run else _make_llm()
-    bm25, chroma, classifier, source_weights = _build_retriever_components(dry_run=args.dry_run)
+    bm25, chroma, classifier, source_weights, hyde_gen, reranker = _build_retriever_components(dry_run=args.dry_run)
 
     from core.rag.hybrid_retriever import HybridRetriever
     hybrid = HybridRetriever(
@@ -416,10 +524,14 @@ def _build_bm25_from_jsonl(sources_path=None) -> "BM25Index":
     return bm25
 
 
-def _build_retriever_components(dry_run: bool = False):
+def _build_retriever_components(dry_run: bool = False, hf_embedding_model: str = ""):
     """构建评估用检索组件。
 
-    Returns: (bm25, chroma, classifier, source_weights)
+    Args:
+        dry_run: 使用假 LLM + 假 embedding
+        hf_embedding_model: 本地 HF 模型名，非空则绕过 Ollama 直接加载
+
+    Returns: (bm25, chroma, classifier, source_weights, hyde_gen, reranker)
     """
     from core.rag.chroma_store import ChromaStore
     from core.rag.query_classifier import QueryClassifier
@@ -433,10 +545,15 @@ def _build_retriever_components(dry_run: bool = False):
         chroma = _build_dry_run_chroma(bm25)
     elif os.path.isdir(str(_CHROMA_PERSIST_DIR)):
         try:
-            from core.rag.embedder import QianwenEmbedding
+            if hf_embedding_model:
+                from core.rag.embedder import HuggingFaceEmbedding
+                emb_fn = HuggingFaceEmbedding(model_name=hf_embedding_model)
+            else:
+                from core.rag.embedder import QianwenEmbedding
+                emb_fn = QianwenEmbedding()
             chroma = ChromaStore(
                 collection_name="knowledge_base",
-                embedding_fn=QianwenEmbedding(),
+                embedding_fn=emb_fn,
                 persist_dir=str(_CHROMA_PERSIST_DIR),
             )
             logger.info("Chroma 持久化索引加载成功")
@@ -465,7 +582,31 @@ def _build_retriever_components(dry_run: bool = False):
     config = _load_sources(_DEFAULT_SOURCES)
     source_weights = config.get("source_weights", {})
 
-    return bm25, chroma, classifier, source_weights
+    # HyDE / Reranker (optional)
+    hyde_gen = None
+    reranker = None
+    if not dry_run:
+        # Reranker
+        try:
+            from core.rag.reranker import Reranker
+            reranker = Reranker(model_name="BAAI/bge-reranker-v2-m3")
+            logger.info("Reranker 初始化成功")
+        except Exception:
+            logger.warning("Reranker 初始化失败（跳过优化组）", exc_info=True)
+        # HyDE
+        try:
+            from core.rag.hyde import HyDEHypothesisGenerator
+            hyde_gen = HyDEHypothesisGenerator(llm=_make_llm())
+            logger.info("HyDE generator 初始化成功")
+        except Exception:
+            logger.warning("HyDE generator 初始化失败（跳过优化组）", exc_info=True)
+    else:
+        from core.rag.reranker import Reranker
+        from core.rag.hyde import HyDEHypothesisGenerator
+        reranker = Reranker(model_name="fake")
+        hyde_gen = HyDEHypothesisGenerator(llm=_make_fake_llm())
+
+    return bm25, chroma, classifier, source_weights, hyde_gen, reranker
 
 
 def _build_dry_run_chroma(bm25):
@@ -522,7 +663,9 @@ def _print_report(results: Dict[str, EvalResult], categories: List[str] = None):
     print(f"{'-'*16} {'-'*9} {'-'*9} {'-'*9}")
 
     group_order = ["dense_bare", "sparse_bare", "dense_full", "sparse_full",
-                   "hybrid_bare", "hybrid_full"]
+                   "hybrid_bare", "hybrid_full",
+                   "hyde", "reranker", "hyde_reranker",
+                   "query_rewrite", "query_rewrite_reranker"]
 
     for name in group_order:
         if name not in results:
@@ -562,9 +705,12 @@ def _print_report(results: Dict[str, EvalResult], categories: List[str] = None):
         print(f"{'Category':<28} {'dense_bare':>10} {'sparse_bare':>11} {'hybrid_full':>11}")
         print(f"{'-'*28} {'-'*10} {'-'*11} {'-'*11}")
         for cat in categories:
-            d_recall = results.get("dense_bare").per_category.get(cat)
-            s_recall = results.get("sparse_bare").per_category.get(cat)
-            h_recall = results.get("hybrid_full").per_category.get(cat)
+            d_recall = results.get("dense_bare")
+            s_recall = results.get("sparse_bare")
+            h_recall = results.get("hybrid_full")
+            d_recall = d_recall.per_category.get(cat) if d_recall else None
+            s_recall = s_recall.per_category.get(cat) if s_recall else None
+            h_recall = h_recall.per_category.get(cat) if h_recall else None
             d_val = f"{d_recall.recall_at_3:.3f}" if d_recall else "N/A"
             s_val = f"{s_recall.recall_at_3:.3f}" if s_recall else "N/A"
             h_val = f"{h_recall.recall_at_3:.3f}" if h_recall else "N/A"
@@ -587,6 +733,10 @@ def main():
                         help="Judge 查询文件路径")
     parser.add_argument("--sample", type=int, default=0,
                         help="只跑前 N 条查询（0=全部）")
+    parser.add_argument("--groups", type=str, default="",
+                        help="只跑指定评估组，逗号分隔。如: --groups reranker,hyde_reranker")
+    parser.add_argument("--hf-embedding", type=str, default="",
+                        help="从 HuggingFace 本地加载 embedding 模型，绕过 Ollama。如: BAAI/bge-large-zh-v1.5")
     args = parser.parse_args()
 
     # Judge 模式
@@ -606,17 +756,25 @@ def main():
         logger.info("抽样 %d 条查询用于评估", args.sample)
 
     # 构建检索组件
-    bm25, chroma, classifier, source_weights = _build_retriever_components(dry_run=args.dry_run)
+    bm25, chroma, classifier, source_weights, hyde_gen, reranker = \
+        _build_retriever_components(dry_run=args.dry_run,
+                                     hf_embedding_model=args.hf_embedding)
+
+    llm = _make_fake_llm() if args.dry_run else _make_llm()
 
     evaluator = RetrievalEvaluator(
         bm25=bm25,
         chroma=chroma,
         classifier=classifier,
         source_weights=source_weights,
+        hyde_generator=hyde_gen,
+        reranker=reranker,
+        llm=llm,
     )
 
-    # 跑 6 组实验
-    results = evaluator.evaluate_all(test_cases)
+    # 跑实验
+    selected_groups = [g.strip() for g in args.groups.split(",") if g.strip()] or None
+    results = evaluator.evaluate_all(test_cases, groups=selected_groups)
 
     # 收集所有 category
     all_cats = set()

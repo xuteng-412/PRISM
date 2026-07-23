@@ -61,6 +61,7 @@ def save_session_meta(session_id: str, meta: Dict[str, Any]) -> None:
             "key_topics": json.dumps(meta.get("key_topics", []), ensure_ascii=False),
             "scale_state": json.dumps(meta.get("scale_state"), ensure_ascii=False),
             "scale_history": json.dumps(meta.get("scale_history", []), ensure_ascii=False),
+            "summary": meta.get("summary", ""),
             "last_active": meta.get("last_active", ""),
             "created_at": meta.get("created_at", ""),
         })
@@ -84,6 +85,7 @@ def load_session_meta(session_id: str) -> Optional[Dict[str, Any]]:
             "key_topics": json.loads(data.get("key_topics", "[]")),
             "scale_state": json.loads(data.get("scale_state", "null")),
             "scale_history": json.loads(data.get("scale_history", "[]")),
+            "summary": data.get("summary", ""),
         }
     except redis.RedisError as e:
         logger.warning("Redis load_session_meta 失败: %s", e)

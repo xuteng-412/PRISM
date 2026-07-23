@@ -1,6 +1,7 @@
 """InterventionReplyGenerator：LCEL 链式 prompt 构建 + LLM 调用"""
 
 from __future__ import annotations
+import logging
 from typing import Optional, List, Dict, Any, AsyncIterator
 
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -10,6 +11,9 @@ from langchain_core.runnables import RunnableLambda
 
 from modules.prompt_guard import wrap_user_text, INSTRUCTION_HIERARCHY_SUFFIX
 from schemas.contracts import InterventionRequest, InterventionResult
+from config.settings import settings as _settings
+
+logger = logging.getLogger(__name__)
 
 
 COMFORT_SYSTEM_PROMPT = """你是一位温暖、富有同理心的心理咨询师。
@@ -19,7 +23,10 @@ COMFORT_SYSTEM_PROMPT = """你是一位温暖、富有同理心的心理咨询�
 - 情绪强度：{intensity}/1.0
 - 风险等级：{risk}/1.0（低风险场景）
 
-## 对话历史（最近几轮对话，用于理解上下文）
+## 早期对话摘要
+{conversation_summary}
+
+## 近期对话历史（最近几轮对话，用于理解上下文）
 {conversation_history}
 
 ## 回应原则
@@ -42,7 +49,10 @@ KNOWLEDGE_SYSTEM_PROMPT = """你是一位具有心理学专业知识背景的咨
 - 情绪强度：{intensity}/1.0
 - 风险等级：{risk}/1.0（中等风险，适合知识干预）
 
-## 对话历史（最近几轮对话，用于理解上下文）
+## 早期对话摘要
+{conversation_summary}
+
+## 近期对话历史（最近几轮对话，用于理解上下文）
 {conversation_history}
 
 ## 知识库检索结果（请基于以下内容回答）
@@ -64,7 +74,10 @@ GENERAL_SYSTEM_PROMPT = """你是一位温和友善的AI助手，运行在一个
 - 情绪强度：{intensity}/1.0
 - 风险等级：{risk}/1.0（极低风险，无需干预）
 
-## 对话历史（最近几轮对话，用于理解上下文）
+## 早期对话摘要
+{conversation_summary}
+
+## 近期对话历史（最近几轮对话，用于理解上下文）
 {conversation_history}
 
 ## 回应原则
@@ -77,6 +90,45 @@ GENERAL_SYSTEM_PROMPT = """你是一位温和友善的AI助手，运行在一个
 """
 
 MAX_HISTORY_FOR_PROMPT = 10  # 注入 prompt 的最大历史轮数
+
+SUMMARIZE_PROMPT = """你是一个会话摘要助手。请将以下对话内容压缩为一段简洁的摘要。
+
+## 已有摘要（如果存在）
+{existing_summary}
+
+## 本轮需要总结的新对话
+{overflow_messages}
+
+## 摘要要求
+1. 提炼关键话题和主题变化
+2. 记录用户提到的重要个人信息（如家庭、工作、健康、药物）
+3. 概括用户的情绪变化趋势
+4. 记录咨询师做过的关键干预或建议
+5. 用中文输出，控制在 300 字以内
+6. 如果已有摘要存在，请将其与新内容合并为一段连贯的摘要
+
+请直接输出摘要文本，不要加前缀或解释。"""
+
+QUERY_ENHANCE_PROMPT = """你是一个检索查询优化助手。用户正在向心理健康知识库提问，但其表达可能口语化、模糊或不完整。
+
+请根据用户当前消息和对话背景，生成一个更适合知识库检索的查询语句。
+
+## 用户当前消息
+{user_text}
+
+## 用户情绪状态
+- 主情绪：{primary_emotion}
+- 情绪强度：{intensity}/1.0
+
+## 近期对话上下文
+{conversation_context}
+
+## 要求
+1. 将口语化表达转换为更精确的检索查询
+2. 补充隐含的心理学关键词（如将"睡不着"扩展为"失眠 睡眠障碍 入睡困难"）
+3. 如果对话上下文显示用户之前提到过相关话题，将其纳入查询
+4. 仅输出优化后的查询文本（纯中文关键词或简短句子），不要加前缀、解释或换行
+5. 控制在 80 字以内"""
 
 
 class InterventionReplyGenerator:
@@ -144,16 +196,121 @@ class InterventionReplyGenerator:
         except Exception:
             pass
 
+    # ── 对话摘要压缩 ──────────────────────────────────────
+
+    def _call_summarize(self, existing_summary: str, overflow_text: str) -> str:
+        """调用 LLM 生成对话摘要。"""
+        system_text = SUMMARIZE_PROMPT.format(
+            existing_summary=existing_summary or "（无）",
+            overflow_messages=overflow_text,
+        )
+        try:
+            reply = self._invoke_chain(system_text, "请生成摘要")
+            return reply.strip()
+        except Exception:
+            # 摘要失败不应阻断主流程，回退到简单拼接
+            return existing_summary or ""
+
+    def _build_conversation_context(self, session_id: Optional[str]) -> tuple[str, str]:
+        """构建对话上下文：返回 (摘要文本, 近期历史文本)。
+
+        当消息超过 MAX_HISTORY_FOR_PROMPT 轮时，将溢出消息压缩为摘要，
+        保留最近轮次作为完整历史，兼顾长期记忆和近期细节。
+        """
+        if not session_id:
+            return "", "（无历史对话，这是第一轮）"
+
+        try:
+            session = self._get_session_store().get_session(session_id)
+            all_msgs = session.get_all_messages()
+        except Exception:
+            return "", "（无法获取对话历史）"
+
+        if not all_msgs:
+            return "", "（无历史对话，这是第一轮）"
+
+        window = MAX_HISTORY_FOR_PROMPT * 2  # 每条消息用户+助手各算一条
+        existing_summary = session.get_summary()
+
+        # 消息未超出窗口：不需要压缩
+        if len(all_msgs) < window:
+            recent = all_msgs[-window:]
+            lines = [f"{'用户' if m['role']=='user' else '助手'}：{m['content']}" for m in recent]
+            return existing_summary, "\n".join(lines)
+
+        # 消息超出窗口：压缩溢出部分
+        overflow = all_msgs[: len(all_msgs) - window]
+        overflow_lines = [f"{'用户' if m['role']=='user' else '助手'}：{m['content']}" for m in overflow]
+        overflow_text = "\n".join(overflow_lines)
+
+        new_summary = self._call_summarize(existing_summary, overflow_text)
+        try:
+            session.save_summary(new_summary)
+        except Exception:
+            pass
+
+        # 近期历史
+        recent = all_msgs[-window:]
+        lines = [f"{'用户' if m['role']=='user' else '助手'}：{m['content']}" for m in recent]
+        return new_summary, "\n".join(lines)
+
+    # ── query enhancement ──────────────────────────────────
+
+    def _enhance_query(self, user_text: str, emotion: dict,
+                       conv_history: str) -> str:
+        """用 LLM 改写用户查询，补充心理学关键词和对话上下文。
+
+        注意：这是轻量级的 query rewriting，不是 HyDE。
+        HyDE 生成完整假设文档（100-200 字），query rewriting
+        只是把口语化表达扩展为 80 字以内的检索查询。
+
+        Args:
+            user_text: 用户原始消息
+            emotion: 情绪标签 dict
+            conv_history: 近期对话历史文本
+
+        Returns:
+            优化后的检索查询字符串，失败时返回原始 user_text
+        """
+        if not self._llm:
+            return user_text
+
+        # 取最近 5 轮对话作为 query 增强上下文
+        history_lines = conv_history.split("\n") if conv_history else []
+        recent_context = "\n".join(history_lines[-10:]) if len(history_lines) > 10 else (
+            conv_history or "（无历史对话）"
+        )
+
+        system_text = QUERY_ENHANCE_PROMPT.format(
+            user_text=user_text,
+            primary_emotion=emotion.get("primary_emotion", "未知"),
+            intensity=emotion.get("intensity", 0.5),
+            conversation_context=recent_context,
+        )
+
+        try:
+            enhanced = self._invoke_chain(system_text, "请优化查询")
+            result = enhanced.strip()
+            if result and len(result) <= 120:
+                logger.debug("Query enhanced: %.80s -> %.80s", user_text, result)
+                return result
+            return user_text
+        except Exception:
+            logger.debug("Query enhancement failed, using original query", exc_info=True)
+            return user_text
+
     # ── streaming (async) methods ──────────────────────────
 
     async def astream_comfort(self, req: InterventionRequest) -> AsyncIterator[str]:
         """安抚路由流式生成：绕过 LCEL，直接调用 self._llm.astream()"""
         emotion = req.emotion or {}
+        conv_summary, conv_history = self._build_conversation_context(req.session_id)
         system_text = COMFORT_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
-            conversation_history=self._format_history(req.session_id),
+            conversation_summary=conv_summary or "（暂无早期对话记录）",
+            conversation_history=conv_history,
         )
         system_text = system_text + INSTRUCTION_HIERARCHY_SUFFIX
         wrapped = wrap_user_text(req.user_text)
@@ -170,11 +327,13 @@ class InterventionReplyGenerator:
     async def astream_general(self, req: InterventionRequest) -> AsyncIterator[str]:
         """通用路由流式生成"""
         emotion = req.emotion or {}
+        conv_summary, conv_history = self._build_conversation_context(req.session_id)
         system_text = GENERAL_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
-            conversation_history=self._format_history(req.session_id),
+            conversation_summary=conv_summary or "（暂无早期对话记录）",
+            conversation_history=conv_history,
         )
         system_text = system_text + INSTRUCTION_HIERARCHY_SUFFIX
         wrapped = wrap_user_text(req.user_text)
@@ -193,8 +352,14 @@ class InterventionReplyGenerator:
         """知识路由流式生成：RAG 检索在流式开始前同步完成"""
         emotion = req.emotion or {}
 
+        # 先构建对话上下文（可能触发摘要压缩）
+        conv_summary, conv_history = self._build_conversation_context(req.session_id)
+
+        # 查询增强：外部 enriched_query > 开关 LLM 重写 > emotion 前缀
         if enriched_query:
             query = enriched_query
+        elif _settings.QUERY_ENHANCE_ENABLED:
+            query = self._enhance_query(req.user_text, emotion, conv_history)
         else:
             query = req.user_text
             if emotion.get("primary_emotion"):
@@ -210,7 +375,8 @@ class InterventionReplyGenerator:
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
             retrieved_knowledge=knowledge_text,
-            conversation_history=self._format_history(req.session_id),
+            conversation_summary=conv_summary or "（暂无早期对话记录）",
+            conversation_history=conv_history,
         )
         system_text = system_text + INSTRUCTION_HIERARCHY_SUFFIX
         wrapped = wrap_user_text(req.user_text)
@@ -228,11 +394,13 @@ class InterventionReplyGenerator:
 
     def generate_comfort(self, req: InterventionRequest) -> InterventionResult:
         emotion = req.emotion or {}
+        conv_summary, conv_history = self._build_conversation_context(req.session_id)
         system_text = COMFORT_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
-            conversation_history=self._format_history(req.session_id),
+            conversation_summary=conv_summary or "（暂无早期对话记录）",
+            conversation_history=conv_history,
         )
         reply = self._invoke_chain(system_text, req.user_text)
         self._save_turn(req.session_id, req.user_text, reply)
@@ -244,11 +412,13 @@ class InterventionReplyGenerator:
 
     def generate_general(self, req: InterventionRequest) -> InterventionResult:
         emotion = req.emotion or {}
+        conv_summary, conv_history = self._build_conversation_context(req.session_id)
         system_text = GENERAL_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
-            conversation_history=self._format_history(req.session_id),
+            conversation_summary=conv_summary or "（暂无早期对话记录）",
+            conversation_history=conv_history,
         )
         reply = self._invoke_chain(system_text, req.user_text)
         self._save_turn(req.session_id, req.user_text, reply)
@@ -261,8 +431,14 @@ class InterventionReplyGenerator:
     def generate_knowledge(self, req: InterventionRequest, enriched_query: str = None) -> InterventionResult:
         emotion = req.emotion or {}
 
+        # 先构建对话上下文（可能触发摘要压缩）
+        conv_summary, conv_history = self._build_conversation_context(req.session_id)
+
+        # 查询增强：外部 enriched_query > 开关 LLM 重写 > emotion 前缀
         if enriched_query:
             query = enriched_query
+        elif _settings.QUERY_ENHANCE_ENABLED:
+            query = self._enhance_query(req.user_text, emotion, conv_history)
         else:
             query = req.user_text
             if emotion.get("primary_emotion"):
@@ -272,13 +448,13 @@ class InterventionReplyGenerator:
         if self._retriever:
             docs = self._retriever.retrieve(query, top_k=3)
         knowledge_text = "\n".join(f"- {d}" for d in docs) if docs else "（知识库暂无相关内容）"
-
         system_text = KNOWLEDGE_SYSTEM_PROMPT.format(
             primary_emotion=emotion.get("primary_emotion", "neutral"),
             intensity=emotion.get("intensity", 0.5),
             risk=emotion.get("risk", 0.0),
             retrieved_knowledge=knowledge_text,
-            conversation_history=self._format_history(req.session_id),
+            conversation_summary=conv_summary or "（暂无早期对话记录）",
+            conversation_history=conv_history,
         )
         reply = self._invoke_chain(system_text, req.user_text)
         self._save_turn(req.session_id, req.user_text, reply)

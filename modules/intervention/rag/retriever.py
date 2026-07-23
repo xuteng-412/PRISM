@@ -16,6 +16,7 @@ from core.rag.bm25_index import BM25Index
 from core.rag.chroma_store import ChromaStore
 from core.rag.hybrid_retriever import HybridRetriever
 from core.rag.external_retriever import ExternalRetriever
+from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +142,33 @@ class KnowledgeRetriever:
             bm25_index=self._bm25,
             source_weights=self._source_weights,
             external_retriever=self._external,
+            reranker=self._create_reranker(),
         )
+
+    def _create_reranker(self):
+        """创建 Reranker 实例（根据 settings 配置）。
+
+        如果 RERANKER_ENABLED=False 或 FlagEmbedding 未安装，
+        静默降级为 None（不影响检索主流程）。
+        """
+        if not settings.RERANKER_ENABLED:
+            logger.info("Reranker 已禁用（RERANKER_ENABLED=False）")
+            return None
+
+        try:
+            from core.rag.reranker import Reranker
+            reranker = Reranker(model_name=settings.RERANKER_MODEL_NAME)
+            logger.info("Reranker 已加载: %s", settings.RERANKER_MODEL_NAME)
+            return reranker
+        except ImportError:
+            logger.warning(
+                "FlagEmbedding 未安装，Reranker 禁用。"
+                "安装: pip install FlagEmbedding"
+            )
+            return None
+        except Exception:
+            logger.warning("Reranker 创建失败，降级为无重排", exc_info=True)
+            return None
 
     def retrieve(self, query: str, top_k: int = 3) -> List[str]:
         """主检索入口：返回文本片段列表（兼容原接口）

@@ -369,9 +369,20 @@ class FakeSession:
     def __init__(self, history=None):
         self.history = list(history) if history else []
         self.added_messages = []
+        self._summary = ""
 
     def get_history_for_prompt(self):
         return list(self.history)
+
+    def get_all_messages(self):
+        """返回所有消息（供摘要压缩使用）。"""
+        return list(self.history)
+
+    def get_summary(self):
+        return self._summary
+
+    def save_summary(self, text):
+        self._summary = text
 
     def add_user_message(self, content):
         self.added_messages.append(("user", content))

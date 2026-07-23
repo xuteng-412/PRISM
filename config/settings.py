@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     SAFETY_NSFW_MODEL_PATH: str = ""  # SigLIP2 NSFW 专用检测模型
     SAFETY_DEVICE: str = "cuda"
 
+    # Reranker（交叉编码器重排，bge-reranker-v2-m3）
+    RERANKER_ENABLED: bool = True
+    RERANKER_MODEL_NAME: str = "BAAI/bge-reranker-v2-m3"
+
+    # RAG 查询改写（LLM 扩展查询关键词，未评估）
+    QUERY_ENHANCE_ENABLED: bool = False
+
     # Tavily search API（知识库 fallback）
     TAVILY_API_KEY: str = ""
 
