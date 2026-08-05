@@ -59,7 +59,7 @@ psy_agent/
 
 ### 2. Prompt 模板 v2.0 ✅
 
-**文件位置**: `config/prompts.py`
+**文件位置**: `modules/intervention/generator.py` (路由 prompts)、`modules/emotion/keyword_engine.py` (情绪识别)
 
 **核心 Prompt 模板**:
 
@@ -262,7 +262,7 @@ chain = THERAPY_STAGE_PROMPT | llm | StrOutputParser()
 |----------|----------|
 | `requirements.txt` | 依赖清单 |
 | `config/settings.py` | 配置管理 |
-| `config/prompts.py` | Prompt 模板 v2.0 |
+| `modules/intervention/generator.py` | Prompt 模板（按路由分化） |
 | `core/llm/base.py` | LLM 适配器 |
 | `core/chain/therapy_chain.py` | 治疗对话链 |
 | `core/memory/session_memory.py` | 会话记忆 |

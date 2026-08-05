@@ -68,6 +68,9 @@ Router 对分派决策的确定程度（0~1）。受 risk 与阈值的距离、�
 
 已删除的类别：crisis_intervention（危机路由不走 RAG，删除）、scale_interpretation（量表 JSON 自带解读规则，删除）。
 
+### 学科维度（Discipline）
+基础心理学知识条目的辅助组织维度，与 9 类问题域分类是两套正交的组织逻辑。取值对应心理学的五个主要研究方向：cognitive（认知心理学）/ developmental（发展心理学）/ personality（人格心理学）/ abnormal_counseling（变态心理学与心理咨询）/ biological（生物心理学）。仅标注在新增的基础知识条目上，用于覆盖度分析；检索过滤仍以 9 类问题域分类为准，学科维度不参与检索。来源为心理学团队提供的《心理学基础知识梳理》。2026-08 已按该梳理完成全课程扫描：psychology_basics 现有 115 条，其中 75 条带 discipline 标注，五个分支均覆盖（cognitive 18 / developmental 18 / personality 13 / abnormal_counseling 17 / biological 9）。
+
 ### 查询分类（Query Classification）
 检索前由 LLM 对用户原始查询做意图分类，输出应该检索的知识 source 和 category 列表。分类结果作为 Chroma metadata 过滤条件，将候选集从全量缩小到相关子集。分类开销约 200ms，带来的候选集缩减（~1000→~100）显著提升 BM25 在更小集合上的精确度。
 

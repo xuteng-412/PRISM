@@ -20,7 +20,7 @@
 | 安全过滤器 | 敏感词库、正则、分级（如 L1 紧急 / L2 记录） | **`modules/safety/`**（Mock/Stub，`MOCK_SAFETY`）；规划将词库与正则迁入并实现 |
 | 情感分析 + 上下文增强 | 多模态情感、融合标签 | `multimodal/`（ASR、表情、音频情感、`emotion_fusion.py`） |
 | 路由决策中心 | `route(emotion, intensity, risk)` → `general` / `knowledge` / `comfort` / `crisis` | **`modules/router/`**（`MOCK_ROUTER`）；与 `TherapyChain` 对齐或拆分 |
-| 情绪安抚链 | LLM + CoT：共情 → 分析 → 建议 | `core/chain/therapy_chain.py`、`config/prompts.py` |
+| 情绪安抚链 | LLM + CoT：共情 → 分析 → 建议 | `core/chain/therapy_chain.py`、`modules/intervention/generator.py` |
 | 知识检索链 | RAG：embedding + top-k + LLM | **规划**：`core/rag/`（retriever、chunk、Milvus/Chroma 适配） |
 | 危机干预链 | 脚本 + `emergency_notify()` 模拟 | **规划**：`core/crisis/`（脚本模板、`emergency_notify`）；与现有 `safety_alert` 打通 |
 | 心理慰藉干预大模型（输出整理） | 结构化输出：`reply`、内部 CoT 轨迹等 | `TherapyResponse`、`TherapyPromptTemplates` 扩展字段 |
@@ -100,7 +100,6 @@ mental-intervene/
 
 ├── config/
 │   ├── settings.py
-│   └── prompts.py
 ├── utils/
 └── docs/
     ├── system_architecture_context.md   # 本文档
