@@ -29,7 +29,14 @@ class _RealReranker:
     def __init__(self, model_name: str):
         try:
             from FlagEmbedding import FlagReranker
-            self._model = FlagReranker(model_name, use_fp16=True)
+            # 优先解析本地模型路径：已是目录直接用，否则从 HF 缓存解析（强制离线，不联网）。
+            # 不能直接把仓库 id 传给 FlagReranker——transformers 4.57 的 _patch_mistral_regex
+            # 会对非本地路径调用 model_info() 联网查元数据，导致本地有模型也走网络。
+            local_path = model_name
+            if not os.path.isdir(model_name):
+                from huggingface_hub import snapshot_download
+                local_path = snapshot_download(model_name, local_files_only=True)
+            self._model = FlagReranker(local_path, use_fp16=True)
         except ImportError:
             raise ImportError(
                 "请安装 FlagEmbedding: pip install FlagEmbedding"

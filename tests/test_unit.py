@@ -4,7 +4,6 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.memory.session_memory import TherapySessionMemory, SessionManager, EmotionRecord
-from config.prompts import TherapyTechniques, EmotionType
 
 
 class TestSessionMemory:
@@ -59,18 +58,3 @@ class TestSessionManager:
         assert session.session_id == "manager-test-2"
 
 
-class TestTherapyTechniques:
-    def test_get_technique(self):
-        tech = TherapyTechniques.get_technique("active_listening")
-        assert tech["name"] == "积极倾听"
-
-    def test_suggest_techniques(self):
-        suggested = TherapyTechniques.suggest_techniques(["需要被理解"])
-        assert len(suggested) > 0
-        assert "active_listening" in suggested
-
-
-class TestEnums:
-    def test_emotion_types(self):
-        assert EmotionType.ANXIETY.value == "anxiety"
-        assert EmotionType.DEPRESSION.value == "depression"

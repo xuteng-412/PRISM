@@ -19,7 +19,7 @@ from typing import List, Dict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.rag.embedder import QianwenEmbedding
+from core.rag.embedder import QianwenEmbedding, HuggingFaceEmbedding
 from core.rag.chroma_store import ChromaStore
 
 CHROMA_PERSIST_DIR = str(PROJECT_ROOT / "data" / "knowledge" / "chroma_index")
@@ -82,7 +82,8 @@ def scan_jsonl(layer: dict) -> List[dict]:
     return entries
 
 
-def build_chroma(entries: List[dict], dry_run: bool = False):
+def build_chroma(entries: List[dict], dry_run: bool = False,
+                  model_name: str = None, hf_embedding_model: str = ""):
     """构建 Chroma 向量索引"""
     if not entries:
         return
@@ -91,7 +92,13 @@ def build_chroma(entries: List[dict], dry_run: bool = False):
     if dry_run:
         return
 
-    embedder = QianwenEmbedding()
+    if hf_embedding_model:
+        embedder = HuggingFaceEmbedding(model_name=hf_embedding_model)
+    else:
+        kwargs = {}
+        if model_name:
+            kwargs["model"] = model_name
+        embedder = QianwenEmbedding(**kwargs)
 
     store = ChromaStore(
         collection_name="knowledge_base",
@@ -126,6 +133,9 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="仅统计，不建索引")
     parser.add_argument("--api-base", help="百炼 API Base URL（默认 .env 中的）")
     parser.add_argument("--api-key", help="百炼 API Key（默认 .env 中的）")
+    parser.add_argument("--model", help="Embedding 模型名称（默认从 .env 读取，如 bge-large-zh-v1.5）")
+    parser.add_argument("--hf-embedding", type=str, default="",
+                        help="从 HuggingFace 本地加载 embedding 模型，绕过 Ollama。如: BAAI/bge-large-zh-v1.5")
     args = parser.parse_args()
 
     print("=== 知识库索引构建 ===\n")
@@ -147,7 +157,8 @@ def main():
         print("\n[错误] 没有找到任何知识条目")
         return
 
-    build_chroma(all_entries, dry_run=args.dry_run)
+    build_chroma(all_entries, dry_run=args.dry_run, model_name=args.model,
+                  hf_embedding_model=args.hf_embedding)
 
     print("\n=== 完成 ===")
 
